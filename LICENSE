@@ -1,0 +1,51 @@
+# Licensing Notice for BaiZe-WDM-TO-VST
+
+This repository contains multiple components with distinct upstream licenses. When using, modifying, or redistributing this repository or binaries built from it, you must comply with the applicable licenses for each component.
+
+---
+
+## 1. Kernel WDM Virtual Audio Driver (`Virtual-Audio-Driver-main/`)
+
+Derived from [MikeTheTech/Virtual-Audio-Driver](https://github.com/MikeTheTech/Virtual-Audio-Driver) (MIT License) and Microsoft Windows Driver Samples / Sysvad (MS-PL).
+See [Virtual-Audio-Driver-main/LICENSE](Virtual-Audio-Driver-main/LICENSE) and [Virtual-Audio-Driver-main/THIRD_PARTY_NOTICES.md](Virtual-Audio-Driver-main/THIRD_PARTY_NOTICES.md).
+
+```text
+MIT License
+
+Copyright (c) 2025 MikeTheTech
+Copyright (c) 2026 BaiZe Audio contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 2. VST3 Bridge Plugins (`wdm-vst3-juce/`) & Control App (`baize-control/`)
+
+Both `wdm-vst3-juce/` and `baize-control/` link against **JUCE 8**.
+
+- Under open-source distribution, JUCE 8-linked targets are governed by the **GNU Affero General Public License v3.0 (AGPL-3.0)** as specified by JUCE's open-source licensing terms (`https://juce.com/legal/juce-8-licence/`).
+- Commercial redistribution without AGPL-3.0 obligations requires an appropriate commercial JUCE license from Raw Material Software Limited.
+- VST3 plug-in technology is governed by Steinberg's VST3 SDK licensing terms included via JUCE.
+
+---
+
+## 3. Auxiliary Tools, Scripts, and Documentation (`endpoint-renamer/`, `driver-wdm/`, `手动安装/`, `docs/`, `build_driver.ps1`)
+
+Licensed under the **MIT License** above, copyright (c) 2026 BaiZe Audio contributors.

@@ -1,0 +1,76 @@
+﻿#------------------------------------------------------------------------------
+# Install BaiZeEndpointRenamer as an ELEVATED "at logon" scheduled task and
+# apply the endpoint names right now.
+#
+# Why elevation is required: the display name has to be written through the
+# endpoint property store (IMMDevice::OpenPropertyStore(STGM_READWRITE) +
+# SetValue + Commit), which is brokered by the audio service.  Writing the same
+# values straight into HKLM\...\MMDevices\Audio\<flow>\{guid}\Properties is
+# denied for standard users AND for elevated administrators (the DACL grants
+# SetValue only to the Audiosrv / AudioEndpointBuilder service SIDs).
+#
+# What gets installed:
+#   %ProgramData%\BaiZeAudio\BaizeEndpointRenamer.exe   stable copy the task runs
+#   Scheduled task "BaiZeEndpointRenamer"                AtLogOn, RunLevel Highest
+#   Log: %TEMP%\baize_renamer.log
+#------------------------------------------------------------------------------
+$ErrorActionPreference = "Stop"
+
+# --- 1) Locate the exe (cmake Release output, or one shipped next to this file)
+$candidates = @(
+    (Join-Path $PSScriptRoot "build\Release\BaiZeEndpointRenamer.exe"),
+    (Join-Path $PSScriptRoot "BaiZeEndpointRenamer.exe")
+)
+$src = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $src) {
+    Write-Error "BaiZeEndpointRenamer.exe not found. Build it first:  cmake -S endpoint-renamer -B endpoint-renamer\build -A x64  ;  cmake --build endpoint-renamer\build --config Release"
+    exit 1
+}
+$src = (Resolve-Path $src).Path
+Write-Host "Source: $src"
+
+# --- 2) Stable copy under ProgramData (survives deleting the package folder) --
+$dir = Join-Path $env:ProgramData "BaiZeAudio"
+if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+$exe = Join-Path $dir "BaizeEndpointRenamer.exe"
+Copy-Item -Force $src $exe
+Write-Host "Installed: $exe"
+
+# --- 3) Drop the legacy Startup-folder copy (it runs UNELEVATED and therefore
+#        can no longer rename anything; the scheduled task replaces it) -------
+$startup = [Environment]::GetFolderPath("Startup")
+$legacy = Join-Path $startup "BaiZeEndpointRenamer.exe"
+if (Test-Path $legacy) {
+    Remove-Item -Force $legacy -ErrorAction SilentlyContinue
+    Write-Host "Removed legacy Startup copy: $legacy"
+}
+
+# --- 4) Scheduled task (needs admin) ----------------------------------------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host ""
+    Write-Host "WARNING: this script is NOT elevated."
+    Write-Host "  * the scheduled task is not registered"
+    Write-Host "  * the names will not be written (the property store needs admin)"
+    Write-Host "  Re-run install_task.bat with 'Run as administrator'."
+} else {
+    try {
+        $action    = New-ScheduledTaskAction -Execute $exe
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Highest
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 3) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName "BaiZeEndpointRenamer" `
+                               -Action $action -Trigger $trigger -Principal $principal `
+                               -Settings $settings `
+                               -Description "Re-apply BaiZe WDM virtual-audio endpoint names after each boot." `
+                               -Force | Out-Null
+        Write-Host "Scheduled task 'BaiZeEndpointRenamer' registered (AtLogOn, RunLevel Highest)."
+    } catch {
+        Write-Host "Scheduled task registration failed: $($_.Exception.Message)"
+    }
+}
+
+# --- 5) Apply now, so no reboot is needed for the first fix -----------------
+Write-Host "Applying names now..."
+& $exe
+Write-Host "Done. Log: $env:TEMP\baize_renamer.log"

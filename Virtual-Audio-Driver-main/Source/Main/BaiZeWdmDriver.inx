@@ -1,0 +1,463 @@
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+Provider    = %ProviderName%
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+DriverVer   = 08/14/2026,1.0.0.2
+CatalogFile = BaiZeWdmDriver.cat
+PnpLockDown = 1
+
+[SourceDisksNames]
+222="BaiZe WDM Driver Disk","",222
+
+[SourceDisksFiles]
+BaiZeWdmDriver.sys=222
+
+[SignatureAttributes]
+BaiZeWdmDriver.sys=SignatureAttributes.DRM
+
+[SignatureAttributes.DRM]
+DRMLevel=1300
+
+[SignatureAttributes.PETrust]
+PETrust=true
+
+[Manufacturer]
+; TargetOSVersion required: DestinationDirs uses DIRID 13 (DriverStore dir, Win10 1709+ / 16299).
+; Without .10.0...16299, InfVerif /u fails with ERROR(1199) and attestation rejects the package.
+%MfgName%=VIRTUALAUDIODRIVER,NT$ARCH$.10.0...16299
+
+[VIRTUALAUDIODRIVER.NT$ARCH$.10.0...16299]
+%VIRTUALAUDIODRIVER_SA.DeviceDesc%=VIRTUALAUDIODRIVER_SA, ROOT\BaiZeWdmDriver
+
+[DestinationDirs]
+VIRTUALAUDIODRIVER_SA.CopyList=13 ; 13=Package's DriverStore directory
+
+
+;=========================================
+;  render interface: BaiZe Play 1
+;=========================================
+[VIRTUALAUDIODRIVER.I.WavePlay1]
+AddReg=VIRTUALAUDIODRIVER.I.WavePlay1.AddReg
+
+[VIRTUALAUDIODRIVER.I.WavePlay1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WavePlay1.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEC_1_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x1
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay1]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyPlay1.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyPlay1.szPname%
+
+;=========================================
+;  render interface: BaiZe Play 2
+;=========================================
+[VIRTUALAUDIODRIVER.I.WavePlay2]
+AddReg=VIRTUALAUDIODRIVER.I.WavePlay2.AddReg
+
+[VIRTUALAUDIODRIVER.I.WavePlay2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WavePlay2.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEC_2_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x1
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay2]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyPlay2.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyPlay2.szPname%
+
+;=========================================
+;  render interface: BaiZe Play 3
+;=========================================
+[VIRTUALAUDIODRIVER.I.WavePlay3]
+AddReg=VIRTUALAUDIODRIVER.I.WavePlay3.AddReg
+
+[VIRTUALAUDIODRIVER.I.WavePlay3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WavePlay3.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEC_3_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x1
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay3]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyPlay3.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyPlay3.szPname%
+
+;=========================================
+;  render interface: BaiZe Play 4
+;=========================================
+[VIRTUALAUDIODRIVER.I.WavePlay4]
+AddReg=VIRTUALAUDIODRIVER.I.WavePlay4.AddReg
+
+[VIRTUALAUDIODRIVER.I.WavePlay4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WavePlay4.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEC_4_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x1
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay4]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyPlay4.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyPlay4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyPlay4.szPname%
+
+;=========================================
+;  VIRTUALAUDIODRIVER_SA
+;=========================================
+[VIRTUALAUDIODRIVER_SA.CopyList]
+BaiZeWdmDriver.sys
+
+[VIRTUALAUDIODRIVER_SA.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,BaiZeWdmDriver.sys
+
+;
+;  For demo only, please review these power management settings for your
+;  architecture.
+;
+HKR,PowerSettings,SingleComponentMultiFxStates,3,1,0,0,0  ; Turn on multi Fx support.
+HKR,PowerSettings,ConservationIdleTime,3,3,0,0,0          ; 3 seconds for idle power management when on battery
+HKR,PowerSettings,PerformanceIdleTime,3,3,0,0,0           ; 3 seconds for idle power management when on AC power
+HKR,PowerSettings,IdlePowerState,3,3,0,0,0                ; go to D3 for idle power management
+
+HKR,Drivers,SubClasses,,"wave,midi,mixer"
+
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\midi\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+
+HKR,Drivers\wave\wdmaud.drv,Description,,%VIRTUALAUDIODRIVER_SA.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%VIRTUALAUDIODRIVER_SA.DeviceDesc%
+
+; Custom bridge-pin friendly names (isolated to HKR\MediaCategories for Universal INF compliance)
+HKR,MediaCategories\%BAIZE_PLAY1_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WavePlay1.szPname%
+HKR,MediaCategories\%BAIZE_PLAY2_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WavePlay2.szPname%
+HKR,MediaCategories\%BAIZE_PLAY3_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WavePlay3.szPname%
+HKR,MediaCategories\%BAIZE_PLAY4_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WavePlay4.szPname%
+HKR,MediaCategories\%BAIZE_MIC1_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WaveMic1.szPname%
+HKR,MediaCategories\%BAIZE_MIC2_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WaveMic2.szPname%
+HKR,MediaCategories\%BAIZE_MIC3_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WaveMic3.szPname%
+HKR,MediaCategories\%BAIZE_MIC4_PIN_NAME%,Name,,%VIRTUALAUDIODRIVER.WaveMic4.szPname%
+
+;=========================================
+;  capture interface: BaiZe Mic 1
+;=========================================
+[VIRTUALAUDIODRIVER.I.WaveMic1]
+AddReg=VIRTUALAUDIODRIVER.I.WaveMic1.AddReg
+
+[VIRTUALAUDIODRIVER.I.WaveMic1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WaveMic1.szPname%
+
+; Mic gets its OWN association GUID (CABLEM_N) so Windows treats Play/Mic as
+; independent devices -- disabling the Play endpoint must NOT stop the Mic
+; capture (the IPC bridge feeds the Mic's kernel ring directly).
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEM_1_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x2
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyMic1]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyMic1.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyMic1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyMic1.szPname%
+
+;=========================================
+;  capture interface: BaiZe Mic 2
+;=========================================
+[VIRTUALAUDIODRIVER.I.WaveMic2]
+AddReg=VIRTUALAUDIODRIVER.I.WaveMic2.AddReg
+
+[VIRTUALAUDIODRIVER.I.WaveMic2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WaveMic2.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEM_2_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x2
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyMic2]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyMic2.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyMic2.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyMic2.szPname%
+
+;=========================================
+;  capture interface: BaiZe Mic 3
+;=========================================
+[VIRTUALAUDIODRIVER.I.WaveMic3]
+AddReg=VIRTUALAUDIODRIVER.I.WaveMic3.AddReg
+
+[VIRTUALAUDIODRIVER.I.WaveMic3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WaveMic3.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEM_3_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x2
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyMic3]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyMic3.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyMic3.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyMic3.szPname%
+
+;=========================================
+;  capture interface: BaiZe Mic 4
+;=========================================
+[VIRTUALAUDIODRIVER.I.WaveMic4]
+AddReg=VIRTUALAUDIODRIVER.I.WaveMic4.AddReg
+
+[VIRTUALAUDIODRIVER.I.WaveMic4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.WaveMic4.szPname%
+
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%CABLEM_4_ASSOC%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x2
+
+;  The following lines opt-in to pull mode.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[VIRTUALAUDIODRIVER.I.TopologyMic4]
+AddReg=VIRTUALAUDIODRIVER.I.TopologyMic4.AddReg
+
+[VIRTUALAUDIODRIVER.I.TopologyMic4.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%VIRTUALAUDIODRIVER.TopologyMic4.szPname%
+
+
+;=========================================
+;  VIRTUALAUDIODRIVER_SA
+;=========================================
+[VIRTUALAUDIODRIVER_SA.NT]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration, WDMAUDIO.Registration
+CopyFiles=VIRTUALAUDIODRIVER_SA.CopyList
+AddReg=VIRTUALAUDIODRIVER_SA.AddReg
+
+[VIRTUALAUDIODRIVER_SA.NT.Interfaces]
+;
+;  Interfaces for BaiZe Play 1 render endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WavePlay1%, VIRTUALAUDIODRIVER.I.WavePlay1
+AddInterface=%KSCATEGORY_RENDER%,  %KSNAME_WavePlay1%, VIRTUALAUDIODRIVER.I.WavePlay1
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WavePlay1%, VIRTUALAUDIODRIVER.I.WavePlay1
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyPlay1%, VIRTUALAUDIODRIVER.I.TopologyPlay1
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyPlay1%, VIRTUALAUDIODRIVER.I.TopologyPlay1
+
+;
+;  Interfaces for BaiZe Mic 1 capture endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WaveMic1%, VIRTUALAUDIODRIVER.I.WaveMic1
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WaveMic1%, VIRTUALAUDIODRIVER.I.WaveMic1
+AddInterface=%KSCATEGORY_CAPTURE%, %KSNAME_WaveMic1%, VIRTUALAUDIODRIVER.I.WaveMic1
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyMic1%, VIRTUALAUDIODRIVER.I.TopologyMic1
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyMic1%, VIRTUALAUDIODRIVER.I.TopologyMic1
+
+;
+;  Interfaces for BaiZe Play 2 render endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WavePlay2%, VIRTUALAUDIODRIVER.I.WavePlay2
+AddInterface=%KSCATEGORY_RENDER%,  %KSNAME_WavePlay2%, VIRTUALAUDIODRIVER.I.WavePlay2
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WavePlay2%, VIRTUALAUDIODRIVER.I.WavePlay2
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyPlay2%, VIRTUALAUDIODRIVER.I.TopologyPlay2
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyPlay2%, VIRTUALAUDIODRIVER.I.TopologyPlay2
+
+;
+;  Interfaces for BaiZe Mic 2 capture endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WaveMic2%, VIRTUALAUDIODRIVER.I.WaveMic2
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WaveMic2%, VIRTUALAUDIODRIVER.I.WaveMic2
+AddInterface=%KSCATEGORY_CAPTURE%, %KSNAME_WaveMic2%, VIRTUALAUDIODRIVER.I.WaveMic2
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyMic2%, VIRTUALAUDIODRIVER.I.TopologyMic2
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyMic2%, VIRTUALAUDIODRIVER.I.TopologyMic2
+
+;
+;  Interfaces for BaiZe Play 3 render endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WavePlay3%, VIRTUALAUDIODRIVER.I.WavePlay3
+AddInterface=%KSCATEGORY_RENDER%,  %KSNAME_WavePlay3%, VIRTUALAUDIODRIVER.I.WavePlay3
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WavePlay3%, VIRTUALAUDIODRIVER.I.WavePlay3
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyPlay3%, VIRTUALAUDIODRIVER.I.TopologyPlay3
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyPlay3%, VIRTUALAUDIODRIVER.I.TopologyPlay3
+
+;
+;  Interfaces for BaiZe Mic 3 capture endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WaveMic3%, VIRTUALAUDIODRIVER.I.WaveMic3
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WaveMic3%, VIRTUALAUDIODRIVER.I.WaveMic3
+AddInterface=%KSCATEGORY_CAPTURE%, %KSNAME_WaveMic3%, VIRTUALAUDIODRIVER.I.WaveMic3
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyMic3%, VIRTUALAUDIODRIVER.I.TopologyMic3
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyMic3%, VIRTUALAUDIODRIVER.I.TopologyMic3
+
+;
+;  Interfaces for BaiZe Play 4 render endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WavePlay4%, VIRTUALAUDIODRIVER.I.WavePlay4
+AddInterface=%KSCATEGORY_RENDER%,  %KSNAME_WavePlay4%, VIRTUALAUDIODRIVER.I.WavePlay4
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WavePlay4%, VIRTUALAUDIODRIVER.I.WavePlay4
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyPlay4%, VIRTUALAUDIODRIVER.I.TopologyPlay4
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyPlay4%, VIRTUALAUDIODRIVER.I.TopologyPlay4
+
+;
+;  Interfaces for BaiZe Mic 4 capture endpoint.
+;
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_WaveMic4%, VIRTUALAUDIODRIVER.I.WaveMic4
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_WaveMic4%, VIRTUALAUDIODRIVER.I.WaveMic4
+AddInterface=%KSCATEGORY_CAPTURE%, %KSNAME_WaveMic4%, VIRTUALAUDIODRIVER.I.WaveMic4
+AddInterface=%KSCATEGORY_AUDIO%,   %KSNAME_TopologyMic4%, VIRTUALAUDIODRIVER.I.TopologyMic4
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_TopologyMic4%, VIRTUALAUDIODRIVER.I.TopologyMic4
+
+[VIRTUALAUDIODRIVER_SA.NT.Services]
+AddService=BaiZeWdmDriver,0x00000002,VirtualAudioDriver_Service_Inst
+
+[VirtualAudioDriver_Service_Inst]
+DisplayName   = %VirtualAudioDriver.SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\BaiZeWdmDriver.sys
+
+[VIRTUALAUDIODRIVER_SA.NT.HW]
+AddReg = AUDIOHW.AddReg
+
+[AUDIOHW.AddReg]
+;  FILE_DEVICE_SOUND
+HKR,,DeviceType,0x10001,0x0000001D
+;  SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RWX_RES_RWX
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+
+;=========================================
+;  WDF
+;=========================================
+[VIRTUALAUDIODRIVER_SA.NT.Wdf]
+KmdfService = BaiZeWdmDriver, VIRTUALAUDIODRIVER_SA_WdfSect
+[VIRTUALAUDIODRIVER_SA_WdfSect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+;=========================================
+;  COMMON
+;=========================================
+[Strings]
+
+;Non-localizable
+
+KSNAME_WavePlay1="WavePlay1"
+KSNAME_TopologyPlay1="TopologyPlay1"
+KSNAME_WaveMic1="WaveMic1"
+KSNAME_TopologyMic1="TopologyMic1"
+
+KSNAME_WavePlay2="WavePlay2"
+KSNAME_TopologyPlay2="TopologyPlay2"
+KSNAME_WaveMic2="WaveMic2"
+KSNAME_TopologyMic2="TopologyMic2"
+
+KSNAME_WavePlay3="WavePlay3"
+KSNAME_TopologyPlay3="TopologyPlay3"
+KSNAME_WaveMic3="WaveMic3"
+KSNAME_TopologyMic3="TopologyMic3"
+
+KSNAME_WavePlay4="WavePlay4"
+KSNAME_TopologyPlay4="TopologyPlay4"
+KSNAME_WaveMic4="WaveMic4"
+KSNAME_TopologyMic4="TopologyMic4"
+
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME="{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY="{DDA54A40-1E4C-11D1-A050-405705C10000}"
+
+KSNODETYPE_ANY  = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_Association  = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_FormFactor   = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},0"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+
+
+CABLEC_1_ASSOC="{AAAAAAAA-0000-0000-0000-000000000001}"
+CABLEC_2_ASSOC="{BBBBBBBB-0000-0000-0000-000000000002}"
+CABLEC_3_ASSOC="{CCCCCCCC-0000-0000-0000-000000000003}"
+CABLEC_4_ASSOC="{DDDDDDDD-0000-0000-0000-000000000004}"
+; Mic endpoints get their OWN association so Windows treats Play/Mic as
+; independent devices -- disabling a Play must NOT stop the paired Mic's
+; IPC-fed capture.  The plugin pairs by name/reference-string as a fallback.
+CABLEM_1_ASSOC="{11111111-0000-0000-0000-000000000001}"
+CABLEM_2_ASSOC="{22222222-0000-0000-0000-000000000002}"
+CABLEM_3_ASSOC="{33333333-0000-0000-0000-000000000003}"
+CABLEM_4_ASSOC="{44444444-0000-0000-0000-000000000004}"
+
+BAIZE_PLAY1_PIN_NAME="{7B1A2E01-4D8C-4F10-9A01-000000000001}"
+BAIZE_PLAY2_PIN_NAME="{7B1A2E01-4D8C-4F10-9A01-000000000002}"
+BAIZE_PLAY3_PIN_NAME="{7B1A2E01-4D8C-4F10-9A01-000000000003}"
+BAIZE_PLAY4_PIN_NAME="{7B1A2E01-4D8C-4F10-9A01-000000000004}"
+BAIZE_MIC1_PIN_NAME="{7B1A2E02-4D8C-4F10-9A02-000000000001}"
+BAIZE_MIC2_PIN_NAME="{7B1A2E02-4D8C-4F10-9A02-000000000002}"
+BAIZE_MIC3_PIN_NAME="{7B1A2E02-4D8C-4F10-9A02-000000000003}"
+BAIZE_MIC4_PIN_NAME="{7B1A2E02-4D8C-4F10-9A02-000000000004}"
+;Localizable
+
+ProviderName = "BaiZe Audio"
+MfgName      = "BaiZe Audio"
+MsCopyright  = "BaiZe Audio"
+
+VIRTUALAUDIODRIVER_SA.DeviceDesc="BaiZe WDM Driver"
+VirtualAudioDriver.SvcDesc="BaiZe WDM Driver"
+
+;
+; friendly names
+;
+VIRTUALAUDIODRIVER.WavePlay1.szPname="BaiZe Play 1"
+VIRTUALAUDIODRIVER.TopologyPlay1.szPname="BaiZe Play 1"
+VIRTUALAUDIODRIVER.WaveMic1.szPname="BaiZe Mic 1"
+VIRTUALAUDIODRIVER.TopologyMic1.szPname="BaiZe Mic 1"
+
+VIRTUALAUDIODRIVER.WavePlay2.szPname="BaiZe Play 2"
+VIRTUALAUDIODRIVER.TopologyPlay2.szPname="BaiZe Play 2"
+VIRTUALAUDIODRIVER.WaveMic2.szPname="BaiZe Mic 2"
+VIRTUALAUDIODRIVER.TopologyMic2.szPname="BaiZe Mic 2"
+
+VIRTUALAUDIODRIVER.WavePlay3.szPname="BaiZe Play 3"
+VIRTUALAUDIODRIVER.TopologyPlay3.szPname="BaiZe Play 3"
+VIRTUALAUDIODRIVER.WaveMic3.szPname="BaiZe Mic 3"
+VIRTUALAUDIODRIVER.TopologyMic3.szPname="BaiZe Mic 3"
+
+VIRTUALAUDIODRIVER.WavePlay4.szPname="BaiZe Play 4"
+VIRTUALAUDIODRIVER.TopologyPlay4.szPname="BaiZe Play 4"
+VIRTUALAUDIODRIVER.WaveMic4.szPname="BaiZe Mic 4"
+VIRTUALAUDIODRIVER.TopologyMic4.szPname="BaiZe Mic 4"

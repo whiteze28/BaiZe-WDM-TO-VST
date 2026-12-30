@@ -1,0 +1,9 @@
+# Driver INF/INX files must keep CRLF line endings so catalog hashes match
+*.inf text eol=crlf
+*.inx text eol=crlf
+
+# Windows batch and PowerShell scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.iss text eol=crlf

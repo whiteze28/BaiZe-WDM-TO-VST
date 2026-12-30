@@ -1,0 +1,430 @@
+/*++
+
+Copyright (c) Virtual Audio Driver project. All Rights Reserved.
+
+Module Name:
+
+    loopback.h
+
+Abstract:
+
+    Declaration of the per-cable loopback ring buffer.
+
+    Each "virtual cable" is implemented as one CLoopbackRingBuffer:
+      - The RENDER stream (BaiZe Play N) writes the PCM data the system/DAW
+        plays into the ring buffer.
+      - The CAPTURE stream (BaiZe Mic N) reads the ring buffer and presents it
+        to any application that records the mic endpoint.
+
+    Four instances are owned by the adapter (one per virtual cable, Cable 1..4).
+    They are completely isolated from each other so no cross-talk is possible.
+
+    The buffer is NONPAGED POOL so the render/capture timer DPCs (which run at
+    DISPATCH_LEVEL) can access it safely.  Positions are absolute byte counts
+    (ULONGLONG) masked for indexing.  A spin lock protects the positions.
+
+    For the low-latency IPC transport, a SEPARATE NAMED shared section
+    (\BaseNamedObjects\Global\BaiZeRingN) carries a user-mode mirror of the
+    ring.  The driver copies ring <-> section at PASSIVE_LEVEL (a periodic work
+    item) -- the DPCs never touch the pageable section.  The user-mode mirror
+    header is VD_SHARED_RING.
+
+    NOTE (verified empirically 2026-09-29, plugin 1.2.1 log): the section MUST be
+    created as \BaseNamedObjects\Global\BaiZeRingN.  User-mode
+    OpenFileMapping("Global\\BaiZeRingN") resolves to exactly that object, while
+    a name WITHOUT the Global component (\BaseNamedObjects\BaiZeRingN) is a
+    DIFFERENT object that user mode never finds (every IPC open then fails with
+    ERROR_FILE_NOT_FOUND and the plugins silently fall back to WASAPI).  Do not
+    "simplify" this path.
+
+    On overflow the oldest data is dropped; on underrun the consumer is zero
+    filled (silence).
+
+--*/
+
+#ifndef _VIRTUALAUDIODRIVER_LOOPBACK_H_
+#define _VIRTUALAUDIODRIVER_LOOPBACK_H_
+
+#include <ntddk.h>
+
+// Pool tag used for ring buffer allocations.
+#define LOOPBACK_POOLTAG 'pbCV'
+
+// Default ring buffer size in bytes.  For 48000 Hz / 24-bit / stereo the data
+// rate is 48000 * 2 * 3 = 288000 bytes/s, so 1 << 19 (~0.52 MB) holds about
+// 1.8 seconds of audio.
+#define LOOPBACK_BUFFER_SIZE_BYTES (1 << 19)
+
+// Magic for the shared ring header ('WDSR').
+#define VD_SHARED_MAGIC 0x52534457UL
+
+// LEAF name prefixes for the per-cable user-mode mirror sections -- the DIRECTORY
+// part is supplied by the candidate list in VdIpcCreateBridge, which tries
+// \Sessions\1\BaseNamedObjects\, \Sessions\2\..., \BaseNamedObjects\ and
+// \BaseNamedObjects\Global\ in turn (the last one being the historical name that
+// worked while the format was fixed at 48 kHz).
+//
+// Namespace facts measured with diag_ns (Windows-wide behaviour):
+//   Local\<name>  and  <name>       -> \Sessions\<mySession>\BaseNamedObjects\<name>
+//   Global\<name>                   -> the machine-wide namespace
+//   \Sessions\0\BaseNamedObjects    -> does not exist at all (0xC0000034)
+// which is why the driver's creation context and the app's session must agree.
+//
+// build 10 (v1.1.0): every cable owns TWO independent rings --
+//   * PLAY ring (name BaiZeRingN): written by the Play N render stream and
+//     mirrored to user-mode (WDM-TO-VST reads what is playing = loopback).
+//   * MIC ring  (name BaiZeMicN) : written ONLY by the IPC bridge on behalf of
+//     VST-TO-WDM, read by the Mic N capture stream (virtual microphone).
+#define VD_RING_NAME_PREFIX     L"BaiZeRing"
+#define VD_MIC_RING_NAME_PREFIX L"BaiZeMic"
+
+// The user-mode mirror header.  Sits at the start of the named section; the
+// PCM mirror ring follows at offset sizeof(VD_SHARED_RING).
+//
+// build 12: Version 2 adds FormatSerial.  The format fields (SampleRate /
+// Channels / BitsPerSample / BlockAlign) describe the format the attached
+// endpoint stream is running RIGHT NOW; the driver bumps FormatSerial whenever
+// they change so the plugin can re-adapt (it uses to assume 48k/24-bit/6 bytes).
+// **Must stay byte-identical to wdm-vst3-juce/vd_ipc.h.**
+typedef struct _VD_SHARED_RING
+{
+    ULONG  Magic;              // VD_SHARED_MAGIC
+    ULONG  Version;            // 2
+    ULONG  SampleRate;         // e.g. 48000
+    ULONG  Channels;           // 2
+    ULONG  BitsPerSample;      // 16 / 24 / 32
+    ULONG  BlockAlign;         // bytes per frame (4 / 6 / 8)
+    ULONG  RingSize;           // power of two, bytes
+    ULONG  Flags;              // direction: Flags & VD_IPC_DIR_MASK (+ request bits)
+    volatile LONGLONG WritePos; // absolute bytes written into the mirror
+    volatile LONGLONG ReadPos;  // absolute bytes drained from the mirror
+    volatile ULONG FormatSerial; // bumped on any format change
+    ULONG  SubFormat;          // VD_SUBFORMAT_PCM / VD_SUBFORMAT_FLOAT
+} VD_SHARED_RING, *PVD_SHARED_RING;
+
+// VD_SHARED_RING::SubFormat values (build 12).
+#define VD_SUBFORMAT_PCM    0
+#define VD_SUBFORMAT_FLOAT  1   // 32-bit IEEE float
+
+//=============================================================================
+// VD_SHARED_RING::Flags layout -- build 33.
+//
+// The DIRECTION lives in the low two bits and MUST always be read as
+// "Flags & VD_IPC_DIR_MASK": bit 31 is a REQUEST bit, and a raw "Flags =="
+// comparison against VD_IPC_DIR_READ/WRITE would silently fail (or worse, treat
+// a reset request as "no direction") as soon as the plugin raises it.
+//
+// reset request protocol, plugin 1.2.9+ (M4):
+//   The plugin used to zero the shared WritePos/ReadPos by itself when the
+//   endpoint format changed.  Those counters are the DRIVER's mirror cursors:
+//   the bridge derives "new bytes" from them, so a unilateral reset looked like
+//   up to a whole ring of stale audio and produced one noise burst followed by a
+//   long silence.  Since 1.2.9 the plugin only *requests* the reset by setting
+//   bit 31 (plus bumping FormatSerial) and leaves the counters alone; the driver
+//   acknowledges it in VdIpcCopy() by clearing the bit and resetting the PAIR of
+//   mirror cursors at a point where it knows both sides.
+//   The struct layout is unchanged (the macro only documents the bit), so old
+//   and new plugins see the same ring offset.
+//=============================================================================
+#define VD_IPC_DIR_NONE           0
+#define VD_IPC_DIR_READ           1      // ring -> section (WDM-TO-VST reads)
+#define VD_IPC_DIR_WRITE          2      // section -> ring (VST-TO-WDM writes)
+#define VD_IPC_DIR_MASK           0x3UL  // direction = Flags & VD_IPC_DIR_MASK
+#define VD_IPC_FLAG_RESET_REQUEST 0x80000000UL  // bit 31: 'please reset the pair'
+
+// D1-10 (2026-10-02): VdCreateNamedRingSection() was REMOVED.  It created eight
+// \BaseNamedObjects\...  sections with an "Everyone: SECTION_MAP_READ |
+// SECTION_MAP_WRITE" DACL on every boot, i.e. the exact opposite of the
+// "the plugin creates it, the driver opens it" contract this driver moved to in
+// build 24, and it handed any local process a writable window into the kernel
+// ring.  The driver now only ever OPENS (VdIpcOpenExisting) and never creates.
+class CLoopbackRingBuffer
+{
+public:
+    CLoopbackRingBuffer()
+        : m_pBuffer(NULL),
+          m_ulBufferSize(0),
+          m_ulMask(0),
+          m_ullWritePos(0),
+          m_ullReadPos(0),
+          m_ulBlockAlign(6),      // 24-bit stereo (the historical default)
+          m_bInitialized(FALSE)
+    {
+        KeInitializeSpinLock(&m_SpinLock);
+    }
+
+    ~CLoopbackRingBuffer()
+    {
+        Cleanup();
+    }
+
+    // Allocate a NONPAGED pool ring.  Call at PASSIVE_LEVEL (adapter Init).
+    NTSTATUS Initialize(_In_ ULONG BufferSizeBytes)
+    {
+        NTSTATUS ntStatus = STATUS_SUCCESS;
+
+        if (m_bInitialized)
+        {
+            Cleanup();
+        }
+
+        // D1-8 (2026-10-02): the doubling loop used to be able to wrap.  With a
+        // requested size > 0x80000000 the shift overflows to 0, the loop then
+        // spins forever (or exits with size == 0 -> m_ulMask = 0xFFFFFFFF,
+        // i.e. every ring index becomes the raw offset and the DPC writes at an
+        // arbitrary address).  Reject anything that cannot be represented as a
+        // positive power of two, and verify the result really is one.
+        if (BufferSizeBytes == 0 || BufferSizeBytes > 0x80000000u)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        ULONG size = 1;
+        while (size < BufferSizeBytes)
+        {
+            size <<= 1;
+        }
+
+        if (size == 0 || (size & (size - 1)) != 0 || size > 0x80000000u)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        m_pBuffer = (PBYTE)ExAllocatePool2(POOL_FLAG_NON_PAGED, size, LOOPBACK_POOLTAG);
+        if (m_pBuffer == NULL)
+        {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        RtlZeroMemory(m_pBuffer, size);
+
+        m_ulBufferSize = size;
+        m_ulMask = size - 1;
+        m_ullWritePos = 0;
+        m_ullReadPos = 0;
+        m_bInitialized = TRUE;
+
+        return ntStatus;
+    }
+
+    // Release the ring.  Call at PASSIVE_LEVEL (adapter teardown).
+    VOID Cleanup()
+    {
+        if (m_pBuffer != NULL)
+        {
+            ExFreePoolWithTag(m_pBuffer, LOOPBACK_POOLTAG);
+            m_pBuffer = NULL;
+        }
+
+        m_ulBufferSize = 0;
+        m_ulMask = 0;
+        m_bInitialized = FALSE;
+    }
+
+    BOOLEAN IsInitialized() const
+    {
+        return m_bInitialized;
+    }
+
+    // Bytes per frame of the stream that owns this ring (4 = 16-bit stereo,
+    // 6 = 24-bit stereo, 8 = 32-bit/32-bit-float stereo).  Set at PASSIVE_LEVEL
+    // from the attached stream's negotiated format; used by Write() to drop a
+    // whole number of frames on overflow.  build 12: no longer hardcoded to 6.
+    VOID SetBlockAlign(_In_ ULONG BlockAlign)
+    {
+        m_ulBlockAlign = (BlockAlign == 0) ? 1 : BlockAlign;
+    }
+
+    ULONG BlockAlign() const
+    {
+        return m_ulBlockAlign;
+    }
+
+    ULONG RingSize() const
+    {
+        // D1-1 (2026-10-02): report 0 while uninitialised.  The IPC bridge uses
+        // this to size the section view, and m_ulBufferSize is only meaningful
+        // after Initialize() succeeded -- reporting a bogus size here would let
+        // the bridge map/index a window the ring does not actually own.
+        return m_bInitialized ? m_ulBufferSize : 0;
+    }
+
+    // Drop all stored data and realign the positions to zero.  Used by the IPC
+    // bridge when a plugin (re)connects in WRITE mode so stale audio from a
+    // previous session is never replayed.  Call at PASSIVE_LEVEL.
+    VOID Reset()
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+        m_ullWritePos = 0;
+        m_ullReadPos  = 0;
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+    // Producer side.  Called from the render stream's timer DPC (DISPATCH_LEVEL).
+    VOID Write(
+        _In_reads_bytes_(Bytes) PBYTE pData,
+        _In_ ULONG Bytes
+    )
+    {
+        if (!m_bInitialized || (Bytes == 0) || (pData == NULL))
+        {
+            return;
+        }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+
+        // Late writer: if the reader has lapped ahead (e.g. a capture stream
+        // ran during a long silence), never write BEHIND the read head -- the
+        // ring would wrap and the reader would decode garbage for a whole cycle.
+        if (m_ullReadPos > m_ullWritePos)
+        {
+            m_ullWritePos = m_ullReadPos;
+        }
+
+        const ULONGLONG ullStored = m_ullWritePos - m_ullReadPos;
+        ULONG           ulMask    = m_ulMask;
+
+        if (Bytes > m_ulBufferSize)
+        {
+            Bytes = m_ulBufferSize;
+        }
+
+        if (ullStored + Bytes > m_ulBufferSize)
+        {
+            ULONGLONG ullOverflow = ullStored + Bytes - m_ulBufferSize;
+
+            // Drop a whole number of frames (the frame size is the attached
+            // stream's block align -- 6 for 24-bit stereo, 8 for 32-bit, ...)
+            // so the reader never decodes shifted samples.
+            const ULONG align = m_ulBlockAlign;
+            if (ullOverflow % align != 0)
+            {
+                ullOverflow += align - (ullOverflow % align);
+            }
+            if (ullOverflow > ullStored)
+            {
+                ullOverflow = ullStored;
+            }
+            m_ullReadPos += ullOverflow;
+        }
+
+        const ULONG offset = (ULONG)(m_ullWritePos & ulMask);
+        const ULONG first  = min(Bytes, m_ulBufferSize - offset);
+
+        RtlCopyMemory(m_pBuffer + offset, pData, first);
+        if (first < Bytes)
+        {
+            RtlCopyMemory(m_pBuffer, pData + first, Bytes - first);
+        }
+
+        m_ullWritePos += Bytes;
+
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+    // Current absolute write position (for the IPC bridge's incremental mirror).
+    ULONGLONG WritePosition()
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+        const ULONGLONG wp = m_ullWritePos;
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+        return wp;
+    }
+
+    // Read the absolute byte range [from, to) WITHOUT consuming (does not touch
+    // the read position).  Used by the IPC bridge to mirror ring->section.
+    VOID ReadRange(
+        _Out_writes_bytes_((ULONG)(to - from)) PBYTE pData,
+        _In_ ULONGLONG from,
+        _In_ ULONGLONG to
+    )
+    {
+        if (!m_bInitialized || to <= from || pData == NULL)
+        {
+            return;
+        }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+
+        ULONG bytes = (ULONG)(to - from);
+        if (bytes > m_ulBufferSize)
+        {
+            bytes = m_ulBufferSize;
+        }
+
+        const ULONG offset = (ULONG)(from & m_ulMask);
+        const ULONG first  = min(bytes, m_ulBufferSize - offset);
+
+        RtlCopyMemory(pData, m_pBuffer + offset, first);
+        if (first < bytes)
+        {
+            RtlCopyMemory(pData + first, m_pBuffer, bytes - first);
+        }
+
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+    // Consumer side.  Called from the capture stream's timer DPC (DISPATCH_LEVEL).
+    VOID Read(
+        _Out_writes_bytes_(Bytes) PBYTE pData,
+        _In_ ULONG Bytes
+    )
+    {
+        if (!m_bInitialized || (Bytes == 0) || (pData == NULL))
+        {
+            return;
+        }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+
+        // Reader ahead of the writer (underrun from a late/silent producer):
+        // realign to the write head so we zero-fill instead of reading garbage.
+        if (m_ullReadPos > m_ullWritePos)
+        {
+            m_ullReadPos = m_ullWritePos;
+        }
+
+        const ULONGLONG ullStored = m_ullWritePos - m_ullReadPos;
+        ULONG toCopy = (ULONG)min((ULONGLONG)Bytes, ullStored);
+
+        if (toCopy > 0)
+        {
+            const ULONG offset = (ULONG)(m_ullReadPos & m_ulMask);
+            const ULONG first  = min(toCopy, m_ulBufferSize - offset);
+
+            RtlCopyMemory(pData, m_pBuffer + offset, first);
+            if (first < toCopy)
+            {
+                RtlCopyMemory(pData + first, m_pBuffer, toCopy - first);
+            }
+
+            m_ullReadPos += toCopy;
+        }
+
+        if (toCopy < Bytes)
+        {
+            RtlZeroMemory(pData + toCopy, Bytes - toCopy);
+        }
+
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+private:
+    PBYTE          m_pBuffer;     // Non-paged pool.
+    ULONG          m_ulBufferSize;// Power of two, bytes.
+    ULONG          m_ulMask;      // m_ulBufferSize - 1.
+    ULONGLONG      m_ullWritePos; // Absolute bytes written.
+    ULONGLONG      m_ullReadPos;  // Absolute bytes read.
+    ULONG          m_ulBlockAlign;// Bytes per frame of the attached stream.
+    KSPIN_LOCK     m_SpinLock;
+    BOOLEAN        m_bInitialized;
+};
+
+typedef CLoopbackRingBuffer *PCLoopbackRingBuffer;
+
+#endif // _VIRTUALAUDIODRIVER_LOOPBACK_H_
