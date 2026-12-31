@@ -154,6 +154,15 @@ function Get-BaizeDevice {
            Where-Object { $_.FriendlyName -match 'BaiZe|VirtualAudioDriver|BaiZeWdmDriver' }
 }
 
+function Test-DriverNodePresent([string]$hwId) {
+    # Match by hardware ID with devcon (the actual PnP instance ID may be
+    # ROOT\MEDIA\0001, so a Get-PnpDevice InstanceId prefix check is unreliable).
+    try {
+        $out = @(& $devcon find $hwId 2>&1 | ForEach-Object { ([string]$_).Trim() })
+        return [bool]($out | Where-Object { $_ -match '^(?i)ROOT\\' })
+    } catch { return $false }
+}
+
 # ============================================================ 开场
 Write-Host ''
 Write-Host '  BaiZe WDM 虚拟声卡 · 一键安装' -ForegroundColor Magenta
@@ -291,6 +300,7 @@ if ($tsOn) {
 
 # ============================================================ 5. 驱动
 Step '步骤 5/6 · 安装驱动'
+$oldNodeBlocked = $false
 if (-not $SkipClean) {
     if ($dev) {
         Write-Host ''
@@ -309,10 +319,31 @@ if (-not $SkipClean) {
         }
     }
     Info '清理旧设备与旧驱动包 ...'
+    $retriedAudioSrv = $false
     foreach ($hwId in @('ROOT\BaiZeWdmDriver', 'ROOT\VirtualAudioDriver')) {
+        if ($DryRun) {
+            Run $devcon @('remove', $hwId) | Out-Null
+            continue
+        }
+        if (-not (Test-DriverNodePresent $hwId)) {
+            Info ("未发现旧设备节点 {0}" -f $hwId)
+            continue
+        }
         $rcRm = Run $devcon @('remove', $hwId)
-        if (-not $DryRun -and $rcRm -ne 0 -and $hwId -eq 'ROOT\BaiZeWdmDriver') {
-            Info ("devcon remove {0} 返回 {1}（若首次改名升级属正常）" -f $hwId, $rcRm)
+        if ($rcRm -eq 1 -and -not $retriedAudioSrv) {
+            $retriedAudioSrv = $true
+            Info ("devcon remove {0} 返回 1，尝试刷新 AudioSrv 后重试..." -f $hwId)
+            try { Restart-Service -Name 'AudioSrv' -Force -ErrorAction SilentlyContinue } catch { }
+            Start-Sleep -Milliseconds 900
+            $rcRm = Run $devcon @('remove', $hwId)
+        }
+        if ($rcRm -eq 0) {
+            OK ("旧设备节点 {0} 已移除" -f $hwId)
+        } elseif ($hwId -eq 'ROOT\BaiZeWdmDriver') {
+            $oldNodeBlocked = $true
+            Warn ("旧设备节点 {0} 未能热移除（devcon={1}），稍后将跳过 devcon install 以避免创建重复设备节点。" -f $hwId, $rcRm)
+        } else {
+            Info ("devcon remove {0} 返回 {1}" -f $hwId, $rcRm)
         }
     }
     $lines = @()
@@ -344,20 +375,25 @@ if (-not $DryRun) {
 }
 OK '驱动包已入库'
 
-Info '创建 ROOT\BaiZeWdmDriver 设备（这一步才会出现 8 个端点）...'
-$rc = Run $devcon @('install', $infPath, 'ROOT\BaiZeWdmDriver')
-if (-not $DryRun) {
-    if ($rc -eq 1) {
-        $devconNeedReboot = $true
-        Warn '设备已写入，但旧驱动仍被 DAW/音频进程占用未能热卸载（devcon exit 1 = 需要重启完成生效）'
-    } elseif ($rc -ne 0) {
-        Bad "devcon install 失败 (exit $rc)"
-        exit 1
+if ($oldNodeBlocked) {
+    $devconNeedReboot = $true
+    Warn '旧设备节点未能热移除：驱动包已入库更新，已跳过 devcon install（避免创建重复的 ROOT\BaiZeWdmDriver 节点）；请重启电脑完成生效。'
+} else {
+    Info '创建 ROOT\BaiZeWdmDriver 设备（这一步才会出现 8 个端点）...'
+    $rc = Run $devcon @('install', $infPath, 'ROOT\BaiZeWdmDriver')
+    if (-not $DryRun) {
+        if ($rc -eq 1) {
+            $devconNeedReboot = $true
+            Warn '设备已写入，但旧驱动仍被 DAW/音频进程占用未能热卸载（devcon exit 1 = 需要重启完成生效）'
+        } elseif ($rc -ne 0) {
+            Bad "devcon install 失败 (exit $rc)"
+            exit 1
+        } else {
+            OK '设备已创建'
+        }
     } else {
         OK '设备已创建'
     }
-} else {
-    OK '设备已创建'
 }
 
 # ============================================================ 6. 插件 + 改名

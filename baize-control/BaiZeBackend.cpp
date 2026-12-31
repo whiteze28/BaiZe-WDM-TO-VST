@@ -208,6 +208,21 @@ std::wstring readPropString(IPropertyStore* ps, const PROPERTYKEY& pk)
     return out;
 }
 
+int effectiveWaveFormatBits(const WAVEFORMATEX* wf)
+{
+    if (!wf)
+        return 0;
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        wf->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
+    {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
+        if (ext->Samples.wValidBitsPerSample > 0 &&
+            ext->Samples.wValidBitsPerSample <= wf->wBitsPerSample)
+            return (int)ext->Samples.wValidBitsPerSample;
+    }
+    return (int)wf->wBitsPerSample;
+}
+
 void readDeviceFormat(IPropertyStore* ps, int& outRate, int& outBits, int& outCh)
 {
     outRate = 0;
@@ -224,7 +239,7 @@ void readDeviceFormat(IPropertyStore* ps, int& outRate, int& outBits, int& outCh
         const auto* wf = reinterpret_cast<const WAVEFORMATEX*>(pv.blob.pBlobData);
         outCh   = (int)wf->nChannels;
         outRate = (int)wf->nSamplesPerSec;
-        outBits = (int)wf->wBitsPerSample;
+        outBits = effectiveWaveFormatBits(wf);
     }
     PropVariantClear(&pv);
 }
@@ -310,7 +325,8 @@ void probeIpcRing(int slot, ChannelStatus& ch, uint64_t& lastWritePos)
     if (view != nullptr)
     {
         const auto* ring = reinterpret_cast<const volatile VD_SHARED_RING*>(view);
-        if (ring->Magic == VD_SHARED_MAGIC && ring->Version == 2)
+        if (ring->Magic == VD_SHARED_MAGIC &&
+            (ring->Version & 0xFFFFu) >= VD_SHARED_VERSION_BASE)
         {
             for (int attempt = 0; attempt < 8; ++attempt)
             {
@@ -648,7 +664,7 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
                         if (SUCCEEDED(policy->GetDeviceFormat(ch.endpointId.toWideCharPointer(), 0, &wf)) && wf)
                         {
                             ch.sampleRate    = (int)wf->nSamplesPerSec;
-                            ch.bitsPerSample = (int)wf->wBitsPerSample;
+                            ch.bitsPerSample = effectiveWaveFormatBits(wf);
                             ch.channels      = (int)wf->nChannels;
                             CoTaskMemFree(wf);
                         }
@@ -718,10 +734,9 @@ ActionResult BaiZeBackend::renameEndpoints(const std::array<juce::String, 8>& ta
             if (target.isEmpty())
                 continue;
 
-            const std::wstring curDesc     = readPropString(ro.ptr, kPkDeviceDesc);
-            const std::wstring curFriendly = readPropString(ro.ptr, kPkFriendlyName);
-            const std::wstring wTarget     = toWide(target);
-            if (curDesc == wTarget && curFriendly == wTarget)
+            const std::wstring curDesc = readPropString(ro.ptr, kPkDeviceDesc);
+            const std::wstring wTarget = toWide(target);
+            if (curDesc == wTarget)
                 continue;
 
             ComPtr<IPropertyStore> rw;
@@ -944,7 +959,6 @@ juce::String BaiZeBackend::exportDiagnosticsReport(const SystemSnapshot& snap) c
 ControlConfig BaiZeBackend::loadConfig() const
 {
     ControlConfig cfg;
-    cfg.customNames = defaultNames();
     const juce::File f = getConfigFile();
     if (!f.existsAsFile())
         return cfg;
@@ -953,15 +967,6 @@ ControlConfig BaiZeBackend::loadConfig() const
     if (auto* obj = parsed.getDynamicObject())
     {
         cfg.updateManifestUrl = obj->getProperty("updateManifestUrl").toString();
-        if (auto* arr = obj->getProperty("customNames").getArray())
-        {
-            for (int i = 0; i < juce::jmin(8, arr->size()); ++i)
-            {
-                const auto s = (*arr)[i].toString().trim();
-                if (s.isNotEmpty())
-                    cfg.customNames[(size_t)i] = s;
-            }
-        }
     }
     return cfg;
 }
@@ -973,10 +978,6 @@ bool BaiZeBackend::saveConfig(const ControlConfig& cfg) const
 
     auto* root = new juce::DynamicObject();
     root->setProperty("updateManifestUrl", cfg.updateManifestUrl);
-    juce::Array<juce::var> arr;
-    for (const auto& s : cfg.customNames)
-        arr.add(s);
-    root->setProperty("customNames", arr);
 
     return f.replaceWithText(juce::JSON::toString(juce::var(root), false));
 }

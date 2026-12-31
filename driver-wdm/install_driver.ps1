@@ -71,17 +71,39 @@ function Enable-TestMode {
     Write-Host '  完成'
 }
 
+function Test-DriverNodePresent([string]$hwId) {
+    # Match by hardware ID with devcon (the actual PnP instance ID may be
+    # ROOT\MEDIA\0001, so a Get-PnpDevice InstanceId prefix check is unreliable).
+    try {
+        $out = @(& $devcon find $hwId 2>&1 | ForEach-Object { ([string]$_).Trim() })
+        return [bool]($out | Where-Object { $_ -match '^(?i)ROOT\\' })
+    } catch { return $false }
+}
+
 function Remove-OldDriver {
     Write-Step '清理旧驱动'
     $retriedAudioSrv = $false
+    $allRemoved = $true
     foreach ($hwId in @('ROOT\BaiZeWdmDriver', 'ROOT\VirtualAudioDriver')) {
+        if (-not (Test-DriverNodePresent $hwId)) {
+            Write-Host "  未发现旧设备节点 $hwId"
+            continue
+        }
         & $devcon remove $hwId 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 1 -and -not $retriedAudioSrv) {
+        $rc = $LASTEXITCODE
+        if ($rc -eq 1 -and -not $retriedAudioSrv) {
             $retriedAudioSrv = $true
             Write-Host "  设备 $hwId 暂时被占用 (devcon=1)，尝试刷新 AudioSrv 释放句柄并重试移除..." -ForegroundColor Yellow
             try { Restart-Service -Name 'AudioSrv' -Force -ErrorAction SilentlyContinue } catch { }
             Start-Sleep -Milliseconds 900
             & $devcon remove $hwId 2>&1 | Out-Null
+            $rc = $LASTEXITCODE
+        }
+        if ($rc -eq 0) {
+            Write-Host "  已移除旧设备节点 $hwId"
+        } else {
+            $allRemoved = $false
+            Write-Host "  [警告] 旧设备节点 $hwId 未能热移除 (devcon=$rc)，将跳过 devcon install 避免创建重复设备节点。" -ForegroundColor Yellow
         }
     }
     $lines = @(& $pnputil /enum-drivers | ForEach-Object { $_.Trim() })
@@ -94,9 +116,11 @@ function Remove-OldDriver {
             & $pnputil /delete-driver $prev.Trim() /uninstall /force | Out-Null
         }
     }
+    return $allRemoved
 }
 
 function Install-Driver {
+    param([bool]$OldDriverBlocked = $false)
     Write-Step '安装驱动包 (pnputil)'
     $needReboot = $false
     & $pnputil /add-driver $infPath /install
@@ -108,6 +132,11 @@ function Install-Driver {
         throw "pnputil /add-driver 失败 (exit $rc)"
     }
     Write-Host '  驱动包已入 DriverStore'
+
+    if ($OldDriverBlocked) {
+        Write-Host '  [注意] 旧设备节点未能热移除：驱动包已入库更新，跳过 devcon install（避免再创建一个 ROOT\BaiZeWdmDriver 节点），请重启电脑完成生效。' -ForegroundColor Yellow
+        return 2
+    }
 
     Write-Step '创建设备 ROOT\BaiZeWdmDriver'
     & $devcon install $infPath ROOT\BaiZeWdmDriver
@@ -207,8 +236,8 @@ try {
         }
     } else {
         Install-Cert
-        Remove-OldDriver
-        $instRc = Install-Driver
+        $oldDriverBlocked = -not (Remove-OldDriver)
+        $instRc = Install-Driver -OldDriverBlocked $oldDriverBlocked
         if ($instRc -eq 2) {
             Invoke-Renamer -NoApply
             Register-PostRebootFormat

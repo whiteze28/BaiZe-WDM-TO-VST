@@ -71,7 +71,6 @@ struct ActionResult
 struct ControlConfig
 {
     juce::String updateManifestUrl;
-    std::array<juce::String, 8> customNames;
 };
 
 class BaiZeBackend

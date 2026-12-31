@@ -229,11 +229,13 @@ static void dumpInterfaces()
 int wmain()
 {
     _wfopen_s(&gLog, L"diag_output.txt", L"w, ccs=UTF-16LE");
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comCounted = (hrCom == S_OK || hrCom == S_FALSE);
     dump(eRender, L"RENDER (playback)");
     dump(eCapture, L"CAPTURE (record)");
     dumpInterfaces();
-    CoUninitialize();
+    if (comCounted)
+        CoUninitialize();
     if (gLog)
         fclose(gLog);
     out(L"\nDone. 结果也写入了同目录的 diag_output.txt\n按回车退出...");

@@ -395,8 +395,9 @@ UpdateCheckOutcome BaiZeUpdater::checkManifestSync(const juce::String& url,
         compareVersions(out.remote.controlVersion, localControlVer) > 0)
         out.hasControlUpdate = true;
 
-    if (out.remote.driverBuild.isNotEmpty() && localDriverBuild.isNotEmpty() &&
-        extractTrailingNumber(out.remote.driverBuild) > extractTrailingNumber(localDriverBuild))
+    if (out.remote.driverBuild.isNotEmpty() &&
+        (localDriverBuild.isEmpty() ||
+         extractTrailingNumber(out.remote.driverBuild) > extractTrailingNumber(localDriverBuild)))
         out.hasDriverUpdate = true;
 
     if (out.remote.pluginsVersion.isNotEmpty() && localPluginsVer.isNotEmpty() &&

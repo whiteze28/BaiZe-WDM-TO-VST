@@ -1656,8 +1656,10 @@ VOID CMiniportWaveRTStream::UpdatePosition
     }
     ULONG ByteDisplacement = (ULONG)disp64;
 
-    // Increment presentation position even after last buffer is rendered.
-    m_ullPresentationPosition += ByteDisplacement;
+    // build 54: presentation position is advanced with the CONSUMED (aligned,
+    // EoS-clamped) byte count below, the same amount by which the DMA/linear
+    // positions advance.  Advancing it earlier with the raw time-based value
+    // made it drift whenever frame alignment or EoS trimmed the transfer.
 
     // M8 (build 33): how many bytes were really moved into / out of the DMA buffer.
     // For the render direction WriteLoopback always consumes the whole amount; the
@@ -1757,6 +1759,7 @@ VOID CMiniportWaveRTStream::UpdatePosition
     // m_ullDmaTimeStamp is updated in both GetPostion and GetLinearPosition calls
     // so m_ullLinearPosition needs to be updated accordingly here
     //
+    m_ullPresentationPosition += consumed;
     m_ullLinearPosition += consumed;
     
     // Update the DMA time stamp for the next call to GetPosition()

@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.36: code-audit report fixes:
+#   - WdmRender/WdmCapture handshake refusal now closes the bridge on the worker
+#     thread (releasing the Mic writer semaphore + IPC direction/mapping) and
+#     VstToWdmProcessor::openWorker() rebuilds a bridge that never becomes ready
+#     after the grace period, surfacing reasonText() in the UI.
+#   - readFrames()/writeFrames() no longer resize/assign vectors on the audio
+#     thread: prepare() preallocates the worst-case buffers, oversized blocks
+#     degrade safely and increment an atomic counter logged by the worker.
 # 1.2.35: fix VST-TO-WDM channel switching (1 -> 2 -> 1 stayed silent on the
 # first return).  retainBridge()'s async drain ran inside the 200 ms grace
 # window and never re-armed, so the retired Mic 1 bridge kept the
@@ -74,7 +82,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.35 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.36 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)

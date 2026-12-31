@@ -560,6 +560,9 @@ private:
     // rate was unusable.
     std::atomic<unsigned> mNonFinite{ 0 };
     std::atomic<unsigned> mBadRate{ 0 };
+    // build 54: blocks exceeding the preallocated scratch (never resize on the
+    // audio thread). Worker thread logs this counter when it changes.
+    std::atomic<unsigned> mOversizedBlocks{ 0 };
 
     // P0-3 (1.2.12): the part of close() that may run only after the worker is
     // confirmed dead.  close() returns early (and leaks) when the join times out.
@@ -624,6 +627,9 @@ private:
     // render worker (logged every 10 s).  Purely diagnostic.
     std::atomic<unsigned> mOverruns{ 0 };
     std::atomic<unsigned> mResyncCount{ 0 }; // ring backlog resyncs
+    // build 54: oversized audio blocks skipped instead of allocating in
+    // writeFrames(); the render worker logs this counter when it changes.
+    std::atomic<unsigned> mOversizedBlocks{ 0 };
 
     // P0-3 (1.2.12): see the WdmCapture note.
     void teardown();

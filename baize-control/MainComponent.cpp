@@ -431,8 +431,6 @@ void MainComponent::handleApplyAllNames()
     mStatusFooter = r.message;
     if (r.ok)
     {
-        mConfig.customNames = targets;
-        mBackend.saveConfig(mConfig);
         refreshNow(true);
     }
     else

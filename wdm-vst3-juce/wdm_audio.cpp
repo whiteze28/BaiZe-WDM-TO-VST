@@ -2754,8 +2754,10 @@ void WdmCapture::prepare(int maxFrames)
     mPrepareFrames = maxFrames;
     const int maxCh = 2;
     // Pre-reserve up to 8x upsampling/downsampling (e.g. 192 kHz endpoint <->
-    // 44.1 kHz DAW) so readFrames() never allocates on the audio thread.
-    const size_t maxSrcFrames = static_cast<size_t>(maxFrames) * 8 + 64;
+    // 44.1 kHz DAW) + resampler carry margin so readFrames() never allocates on
+    // the audio thread.
+    const size_t maxSrcFrames =
+        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 8 + 64;
     mScratchInterleaved.assign(maxSrcFrames * maxCh + 1, 0.0f);
     mScratchPtrs.resize(static_cast<size_t>(maxCh), nullptr);
     for (int ch = 0; ch < maxCh; ++ch)
@@ -2937,7 +2939,15 @@ void WdmCapture::captureThread()
         // H2/M4 (1.2.9): finish the handshake HERE (open() no longer waits) and
         // then copy, once per iteration, from ONE validated format snapshot.
         if (!ipcHandshakeOnWorker())
+        {
+            // Header was refused after open() had already published this bridge.
+            // The worker cannot join itself, so release the IPC mapping/direction
+            // and the Mic writer semaphore directly on its own thread and mark
+            // the bridge closed/unready; openWorker() will then rebuild it.
+            if (InterlockedCompareExchange(&mRun, 1, 1) == 1)
+                WdmBridge::close();
             return;
+        }
 
         timeBeginPeriod(1);      // 1 ms Sleep granularity (see renderThread note)
 
@@ -2985,6 +2995,7 @@ void WdmCapture::captureThread()
         unsigned  lastUnderruns       = 0;
         unsigned  lastLoggedUnderruns = 0;
         unsigned  lastLoggedDrops     = 0;
+        unsigned  lastLoggedOversized = 0;
         ULONGLONG lastAdaptTick       = GetTickCount64();
         ULONGLONG lastLogTick         = lastAdaptTick;
         ULONGLONG cleanMs             = 0;
@@ -3174,6 +3185,13 @@ void WdmCapture::captureThread()
                        mIpcJitterMs, prio.obtained);
                 lastLoggedUnderruns = under;
                 lastLoggedDrops     = drops;
+                const unsigned oversized = mOversizedBlocks.load(std::memory_order_relaxed);
+                if (oversized != lastLoggedOversized)
+                {
+                    lastLoggedOversized = oversized;
+                    wdmLog("  IPC capture: %u oversized block(s) skipped (preallocated scratch exceeded)",
+                           oversized);
+                }
             }
 
             // One-time alignment: start reading `jitterBytes` behind the write
@@ -3457,18 +3475,15 @@ void WdmCapture::readFrames(float** out, int frameCount)
         armFade(fmt);
     }
 
-    // O1: grow (never shrink) the scratch; this only allocates on the first
-    // blocks or after a large-block surprise, not per callback.
+    // O1/build 54: never grow a vector on the audio thread.  A block larger
+    // than prepare() reserved is dropped to silence and counted for the worker.
     const size_t want = static_cast<size_t>(frameCount) * static_cast<size_t>(chans);
     if (mScratchInterleaved.size() < want)
     {
-        try { mScratchInterleaved.resize(want); }
-        catch (const std::bad_alloc&)
-        {
-            for (int ch = 0; ch < 2; ++ch)
-                std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
-            return;
-        }
+        mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
+        for (int ch = 0; ch < 2; ++ch)
+            std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
+        return;
     }
 
     // ---- rate adaptation (build 12) -----------------------------------------
@@ -3490,28 +3505,27 @@ void WdmCapture::readFrames(float** out, int frameCount)
         const int needIn = juce::jmax(1, static_cast<int>(std::ceil(frameCount * ratio)) + 1);
 
         // Keep all curCarry frames so tiny variable host blocks never drop audio.
-        int curCarry = mCarryFrames.load(std::memory_order_relaxed);
-        if (static_cast<int>(mCarryIn[0].size()) < kResampleMaxCarry ||
-            static_cast<int>(mCarryIn[1].size()) < kResampleMaxCarry)
+        if (mCarryIn[0].size() < kResampleMaxCarry ||
+            mCarryIn[1].size() < kResampleMaxCarry)
         {
-            curCarry = 0;
+            mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
             mCarryFrames.store(0, std::memory_order_relaxed);
+            for (int ch = 0; ch < 2; ++ch)
+                std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
+            return;
         }
-
+        const int curCarry = mCarryFrames.load(std::memory_order_relaxed);
         const int carry   = juce::jlimit(0, kResampleMaxCarry, curCarry);
         const int fresh   = juce::jmax(0, needIn - carry);
         const int availIn = carry + fresh;
 
         if (mScratchInterleaved.size() < static_cast<size_t>(fresh) * chans + 1)
         {
-            try { mScratchInterleaved.resize(static_cast<size_t>(fresh) * chans + 1); }
-            catch (const std::bad_alloc&)
-            {
-                for (int ch = 0; ch < 2; ++ch)
-                    std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
-                mCarryFrames.store(0, std::memory_order_relaxed);
-                return;
-            }
+            mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
+            for (int ch = 0; ch < 2; ++ch)
+                std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
+            mCarryFrames.store(0, std::memory_order_relaxed);
+            return;
         }
         // build 35 (1.2.13): read() still zero-fills whatever it could not
         // supply, but the silent tail is now replaced by the last real frame,
@@ -3550,14 +3564,11 @@ void WdmCapture::readFrames(float** out, int frameCount)
             const size_t needSrcBuf = static_cast<size_t>(availIn + kResampleMargin);
             if (mResampleIn[ch].size() < needSrcBuf)
             {
-                try { mResampleIn[ch].resize(needSrcBuf, 0.0f); }
-                catch (const std::bad_alloc&)
-                {
-                    for (int c = 0; c < 2; ++c)
-                        std::memset(out[c], 0, static_cast<size_t>(frameCount) * 4);
-                    mCarryFrames.store(0, std::memory_order_relaxed);
-                    return;
-                }
+                mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
+                for (int c = 0; c < 2; ++c)
+                    std::memset(out[c], 0, static_cast<size_t>(frameCount) * 4);
+                mCarryFrames.store(0, std::memory_order_relaxed);
+                return;
             }
 
             float* src = mResampleIn[ch].data();
@@ -3795,7 +3806,15 @@ void WdmRender::renderThread()
         // stream from ONE validated snapshot per iteration.  WritePos/ReadPos are
         // NEVER touched by the plugin any more -- a reset is only *requested*.
         if (!ipcHandshakeOnWorker())
+        {
+            // Header was refused after open() had already published this bridge.
+            // The worker cannot join itself, so release the IPC mapping/direction
+            // and the Mic writer semaphore directly on its own thread and mark
+            // the bridge closed/unready; openWorker() will then rebuild it.
+            if (InterlockedCompareExchange(&mRun, 1, 1) == 1)
+                WdmBridge::close();
             return;
+        }
 
         timeBeginPeriod(1);
         WdmFormatSnapshot fmt = mSharedFormat;
@@ -3833,6 +3852,7 @@ void WdmRender::renderThread()
 
         // build 35 (1.2.13): diagnostic counters (see the 10 s log below).
         unsigned  lastLoggedOverruns = 0;
+        unsigned  lastLoggedOversized = 0;
         ULONGLONG lastLogTick        = GetTickCount64();
         ULONGLONG lastActiveTick     = lastLogTick;
 
@@ -3937,6 +3957,13 @@ void WdmRender::renderThread()
                 wdmLog("  IPC render: %d Hz dropped-blocks=%u(+%u) resyncs=%u prio=%s",
                        fmt.sampleRate, over, over - lastLoggedOverruns, resyncs, prio.obtained);
                 lastLoggedOverruns = over;
+                const unsigned oversized = mOversizedBlocks.load(std::memory_order_relaxed);
+                if (oversized != lastLoggedOversized)
+                {
+                    lastLoggedOversized = oversized;
+                    wdmLog("  IPC render: %u oversized block(s) skipped (preallocated scratch exceeded)",
+                           oversized);
+                }
             }
             // NOTE: no Sleep here -- drain the next ready chunk immediately so
             // the plugin-side ring can never overflow.
@@ -4044,7 +4071,8 @@ void WdmRender::prepare(int maxFrames)
     // project rate), the source can be longer still (the interpolator consumes
     // ~needOut * ratio frames).  Reserve generously; the audio path only grows
     // these if a block exceeds it.
-    const size_t resampledFrames = static_cast<size_t>(maxFrames) * 8 + 64;
+    const size_t resampledFrames =
+        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 8 + 64;
     mScratchResampled.assign(resampledFrames * maxCh, 0.0f);
     mScratchSrc.assign(resampledFrames * 8 + 64, 0.0f);
     mScratchTmp.assign(resampledFrames, 0.0f);
@@ -4085,8 +4113,10 @@ void WdmRender::writeFrames(float** in, int frameCount)
                                static_cast<size_t>(chans);
     if (mScratchBlock.size() < blockFloats)
     {
-        try { mScratchBlock.resize(blockFloats); }
-        catch (const std::bad_alloc&) { return; }
+        // Build 54: no audio-thread allocation.  Skip this block (the ring
+        // keeps the previous audio) and let the worker report the overflow.
+        mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
 
     // M2: ramp the first samples in (in place on the DAW buffer) and then
@@ -4115,14 +4145,14 @@ void WdmRender::writeFrames(float** in, int frameCount)
         // WdmRingBuffer::write drop whole chunks (10-20 ms holes).  needOut is
         // still the only size used below, so the bytes written to the ring always
         // match the number of frames actually produced.
-        int curCarry = mCarryFrames.load(std::memory_order_relaxed);
-        if (static_cast<int>(mCarryIn[0].size()) < kResampleMaxCarry ||
-            static_cast<int>(mCarryIn[1].size()) < kResampleMaxCarry)
+        if (mCarryIn[0].size() < kResampleMaxCarry ||
+            mCarryIn[1].size() < kResampleMaxCarry)
         {
-            curCarry = 0;
+            mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
             mCarryFrames.store(0, std::memory_order_relaxed);
+            return;
         }
-
+        const int curCarry = mCarryFrames.load(std::memory_order_relaxed);
         const int carry   = juce::jlimit(0, kResampleMaxCarry, curCarry);
         const int totalIn = carry + frameCount;
         const int needOut = static_cast<int>(std::floor(static_cast<double>(totalIn) / ratio));
@@ -4134,8 +4164,6 @@ void WdmRender::writeFrames(float** in, int frameCount)
             const int keep = juce::jmin(totalIn, kResampleMaxCarry);
             for (int ch = 0; ch < chans && ch < 2; ++ch)
             {
-                if (static_cast<int>(mCarryIn[ch].size()) < keep)
-                    mCarryIn[ch].assign(static_cast<size_t>(keep), 0.0f);
                 for (int i = 0; i < keep; ++i)
                     mCarryIn[ch][static_cast<size_t>(i)] =
                         (i < carry) ? mCarryIn[ch][static_cast<size_t>(i)]
@@ -4156,17 +4184,11 @@ void WdmRender::writeFrames(float** in, int frameCount)
                                              + kResampleMargin);
 
         const size_t needFloats = static_cast<size_t>(needOut) * chans;
-        try
+        if (mScratchResampled.size() < needFloats ||
+            mScratchSrc.size() < static_cast<size_t>(srcFrames) ||
+            mScratchTmp.size() < static_cast<size_t>(needOut))
         {
-            if (mScratchResampled.size() < needFloats)
-                mScratchResampled.resize(needFloats, 0.0f);
-            if (mScratchSrc.size() < static_cast<size_t>(srcFrames))
-                mScratchSrc.resize(static_cast<size_t>(srcFrames), 0.0f);
-            if (mScratchTmp.size() < static_cast<size_t>(needOut))
-                mScratchTmp.resize(static_cast<size_t>(needOut), 0.0f);
-        }
-        catch (const std::bad_alloc&)
-        {
+            mOversizedBlocks.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::fill(mScratchResampled.begin(),

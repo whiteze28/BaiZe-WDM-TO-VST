@@ -163,11 +163,46 @@ static std::wstring endpointFriendlyName(IMMDevice* dev)
     return name;
 }
 
-// -----------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+// RAII COM init guard: only uninitialize when THIS call actually incremented
+// the thread's COM init count (S_OK / S_FALSE), and only on the same thread.
+// RPC_E_CHANGED_MODE means the host already owns the apartment: usable, but
+// must not be balanced with CoUninitialize().
+//------------------------------------------------------------------------------
+class ScopedCom
+{
+public:
+    ScopedCom()
+    {
+        mHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        mCounted = (mHr == S_OK || mHr == S_FALSE);
+        mUsable = (mCounted || mHr == RPC_E_CHANGED_MODE);
+        if (mCounted)
+            mThreadId = GetCurrentThreadId();
+    }
+    ~ScopedCom()
+    {
+        if (mCounted && mThreadId == GetCurrentThreadId())
+            CoUninitialize();
+    }
+    ScopedCom(const ScopedCom&) = delete;
+    ScopedCom& operator=(const ScopedCom&) = delete;
+
+    bool usable() const { return mUsable; }
+    HRESULT result() const { return mHr; }
+
+private:
+    HRESULT mHr = E_FAIL;
+    bool mCounted = false;
+    bool mUsable = false;
+    DWORD mThreadId = 0;
+};
+
+//------------------------------------------------------------------------------
 // Ownership takeover for ACL-protected MMDevices keys (the RME rename-script
 // approach).  Requires an elevated process (Administrators hold these
 // privileges); harmless no-op otherwise.
-// -----------------------------------------------------------------------------
+//------------------------------------------------------------------------------
 static bool enablePrivilege(const wchar_t* name)
 {
     HANDLE tok = nullptr;
@@ -219,9 +254,29 @@ static bool currentUserSid(PSID& outSid)   // caller frees with free()
     return true;
 }
 
+// Original security descriptor/owner/DACL saved before a temporary takeover so
+// it can be restored after the registry write (mirrors set_default_format.ps1).
+struct RegSecurityBackup
+{
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    bool ownerChanged = false;
+    bool daclChanged = false;
+
+    RegSecurityBackup() = default;
+    RegSecurityBackup(const RegSecurityBackup&) = delete;
+    RegSecurityBackup& operator=(const RegSecurityBackup&) = delete;
+    ~RegSecurityBackup()
+    {
+        if (sd)
+            LocalFree(sd);
+    }
+};
+
 // Take ownership of the endpoint's Properties key and grant the current user
-// FullControl.  Returns ERROR_SUCCESS on success.
-static LONG takeOwnershipAndGrant(const std::wstring& path)
+// FullControl.  The original owner/DACL are captured in backup for restore.
+static LONG takeOwnershipAndGrant(const std::wstring& path, RegSecurityBackup& backup)
 {
     enablePrivilege(SE_TAKE_OWNERSHIP_NAME);
     enablePrivilege(SE_RESTORE_NAME);
@@ -231,11 +286,31 @@ static LONG takeOwnershipAndGrant(const std::wstring& path)
     if (!currentUserSid(sid))
         return ERROR_ACCESS_DENIED;
 
+    wchar_t* pPath = _wcsdup(path.c_str());
+    if (!pPath)
+    {
+        free(sid);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
+    const LONG br = (LONG)GetNamedSecurityInfoW(
+        pPath, SE_REGISTRY_KEY,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &backup.owner, nullptr, &backup.dacl, nullptr, &backup.sd);
+    if (br != ERROR_SUCCESS || !backup.sd)
+    {
+        logMsg("    read original security failed lr=%ld", br);
+        free(pPath);
+        free(sid);
+        return br != ERROR_SUCCESS ? br : ERROR_ACCESS_DENIED;
+    }
+
     HKEY key = nullptr;
     LONG lr = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
                             READ_CONTROL | WRITE_DAC | WRITE_OWNER, &key);
     if (lr != ERROR_SUCCESS)
     {
+        free(pPath);
         free(sid);
         return lr;
     }
@@ -245,8 +320,11 @@ static LONG takeOwnershipAndGrant(const std::wstring& path)
                                OWNER_SECURITY_INFORMATION,
                                sid, nullptr, nullptr, nullptr);
     logMsg("    take ownership lr=%ld", lr);
+    if (lr == ERROR_SUCCESS)
+        backup.ownerChanged = true;
 
     // Grant current user FullControl on the DACL.
+    LONG result = lr;
     if (lr == ERROR_SUCCESS)
     {
         EXPLICIT_ACCESS ea = {};
@@ -256,32 +334,59 @@ static LONG takeOwnershipAndGrant(const std::wstring& path)
         ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
         ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
 
-        wchar_t* pPath = _wcsdup(path.c_str());   // W variants take LPWSTR
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        PACL oldDacl = nullptr;
-        if (pPath &&
-            GetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
-                                  DACL_SECURITY_INFORMATION,
-                                  nullptr, nullptr, &oldDacl, nullptr, &sd) == ERROR_SUCCESS)
+        PACL newDacl = nullptr;
+        const DWORD aclRc = SetEntriesInAclW(1, &ea, backup.dacl, &newDacl);
+        if (aclRc == ERROR_SUCCESS)
         {
-            PACL newDacl = nullptr;
-            if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS)
-            {
-                lr = SetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
-                                           DACL_SECURITY_INFORMATION,
-                                           nullptr, nullptr, newDacl, nullptr);
-                logMsg("    grant full control lr=%ld", lr);
-                if (newDacl)
-                    LocalFree(newDacl);
-            }
-            if (sd)
-                LocalFree(sd);
+            result = (LONG)SetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
+                                                 DACL_SECURITY_INFORMATION,
+                                                 nullptr, nullptr, newDacl, nullptr);
+            logMsg("    grant full control lr=%ld", result);
+            if (result == ERROR_SUCCESS)
+                backup.daclChanged = true;
+            if (newDacl)
+                LocalFree(newDacl);
         }
-        free(pPath);
+        else
+        {
+            result = (LONG)aclRc;
+            logMsg("    SetEntriesInAcl failed lr=%ld", result);
+        }
     }
     RegCloseKey(key);
+    free(pPath);
     free(sid);
-    return lr;
+    return result;
+}
+
+// Restore the original DACL first (while we still own the key), then the
+// original owner (SeRestorePrivilege is enabled).
+static void restoreRegistrySecurity(const std::wstring& path, RegSecurityBackup& backup)
+{
+    if (!backup.sd)
+        return;
+    wchar_t* pPath = _wcsdup(path.c_str());
+    if (!pPath)
+        return;
+    if (backup.daclChanged && backup.dacl)
+    {
+        const LONG lr = (LONG)SetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
+                                                    DACL_SECURITY_INFORMATION,
+                                                    nullptr, nullptr, backup.dacl, nullptr);
+        logMsg("    restore DACL lr=%ld", lr);
+    }
+    if (backup.ownerChanged && backup.owner)
+    {
+        const LONG lr = (LONG)SetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
+                                                    OWNER_SECURITY_INFORMATION,
+                                                    backup.owner, nullptr, nullptr, nullptr);
+        logMsg("    restore owner lr=%ld", lr);
+    }
+    free(pPath);
+    LocalFree(backup.sd);
+    backup.sd = nullptr;
+    backup.owner = nullptr;
+    backup.dacl = nullptr;
 }
 
 static LONG writePropValueOnce(const std::wstring& path, const wchar_t* valueName,
@@ -307,8 +412,10 @@ static LONG writePropValue(const std::wstring& path, const wchar_t* valueName,
     if (lr == ERROR_ACCESS_DENIED)
     {
         logMsg("    access denied (lr=5) -> taking ownership and retrying");
-        takeOwnershipAndGrant(path);
+        RegSecurityBackup backup;
+        takeOwnershipAndGrant(path, backup);
         lr = writePropValueOnce(path, valueName, value);
+        restoreRegistrySecurity(path, backup);
     }
     return lr;
 }
@@ -607,20 +714,19 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
     const bool dump = (lpCmdLine && wcsstr(lpCmdLine, L"--dump") != nullptr);
     logMsg("==== BaiZeEndpointRenamer %s ====", dump ? "dump" : "start");
 
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE)
+    ScopedCom com;
+    if (!com.usable())
     {
-        logMsg("CoInitializeEx failed hr=0x%08x", (unsigned)hr);
+        logMsg("CoInitializeEx failed hr=0x%08x", (unsigned)com.result());
         return 1;
     }
 
     IMMDeviceEnumerator* enumerator = nullptr;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                          IID_PPV_ARGS(&enumerator));
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  IID_PPV_ARGS(&enumerator));
     if (FAILED(hr))
     {
         logMsg("no MMDeviceEnumerator hr=0x%08x", (unsigned)hr);
-        CoUninitialize();
         return 1;
     }
 
@@ -678,7 +784,6 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
     }
 
     enumerator->Release();
-    CoUninitialize();
 
     logMsg("renamed %d endpoint(s) -- done", renamed);
     return 0;

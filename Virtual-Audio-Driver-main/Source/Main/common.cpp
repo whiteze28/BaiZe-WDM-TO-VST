@@ -1042,6 +1042,14 @@ VdIpcSelectSection(
     *outOwnerPid = 0;
     *outClaimTick = 0;
 
+    // build 54: a cross-session candidate must be large enough for the caller's
+    // FULL ring window (header + ring), not just the header.  A tiny/forged
+    // section from another session used to win selection and then fail in
+    // VdIpcMapBridge, kicking out a healthy attached plugin.
+    const ULONG ringSize = (b->Ring != NULL) ? b->Ring->RingSize() : 0;
+    const ULONGLONG requiredMaxSize =
+        (ULONGLONG)sizeof(VD_SHARED_RING) + (ULONGLONG)ringSize;
+
     const ULONG lastDir = (b->LastOpenDir > 0 && b->LastOpenDir <= VD_IPC_OPEN_DIR_COUNT)
                               ? (b->LastOpenDir - 1) : MAXULONG;
     ULONG bestScore = 0;
@@ -1078,7 +1086,7 @@ VdIpcSelectSection(
 
         const ULONGLONG maxSize = VdQuerySectionMaximumSize(h);
         PVOID base = NULL;
-        if (maxSize < sizeof(VD_SHARED_RING) ||
+        if (maxSize < requiredMaxSize ||
             !NT_SUCCESS(VdMapSectionIntoSystemProcess(h, sizeof(VD_SHARED_RING), &base)))
         {
             ZwClose(h);
@@ -1663,19 +1671,16 @@ VdIpcCopy(
     const BOOLEAN resetRequested = (rawFlags & VD_IPC_FLAG_RESET_REQUEST) != 0;
 
     // reset request protocol, plugin 1.2.9+ (M4):
-    // take the request away FIRST (the plugin may raise it again immediately),
-    // and only ever touch the MIRROR counters of the shared header -- never the
+    // only ever touch the MIRROR counters of the shared header -- never the
     // driver's own absolute ring counters (see the build 32 regression note
     // below: clamping/resetting LastRingPos into the mirror's [0, RingSize)
     // space is what produced the "whole ring of new data" burst).
-    if (resetRequested)
-    {
-        // Clear exactly bit 31 and nothing else (the mask is value-preserving in
-        // LONG, so this is warning-free under /WX and cannot touch the direction
-        // bits or any future request bit).
-        InterlockedAnd((volatile LONG*)&b->Shared->Flags,
-                       (LONG)(~VD_IPC_FLAG_RESET_REQUEST));
-    }
+    //
+    // build 54: acknowledge the reset (clear RESET_REQUEST) only AFTER the
+    // cursors/ring have been reset and a full barrier has been issued.  The
+    // plugin waits for this bit to become 0 before reading/writing again; if we
+    // cleared it first, it could act on the old WritePos between the clear and
+    // the InterlockedExchange64 below.
 
     // Direction changed (0->READ/WRITE, READ<->WRITE, ...): RESYNC the streams.
     // Without this, a plugin connecting MID-playback made the mirror replay the
@@ -1696,6 +1701,12 @@ VdIpcCopy(
             b->Ring->Reset();                            // drop stale ring audio
             InterlockedExchange64(&b->Shared->WritePos, 0);
             InterlockedExchange64(&b->Shared->ReadPos, 0);
+        }
+        if (resetRequested)
+        {
+            KeMemoryBarrier();
+            InterlockedAnd((volatile LONG*)&b->Shared->Flags,
+                           (LONG)(~VD_IPC_FLAG_RESET_REQUEST));
         }
         return;   // skip this cycle; the fresh copy starts next cycle
     }
@@ -1725,6 +1736,10 @@ VdIpcCopy(
         }
         InterlockedExchange64(&b->Shared->WritePos, 0);
         InterlockedExchange64(&b->Shared->ReadPos, 0);
+        // Publish all resets before releasing the plugin from its wait loop.
+        KeMemoryBarrier();
+        InterlockedAnd((volatile LONG*)&b->Shared->Flags,
+                       (LONG)(~VD_IPC_FLAG_RESET_REQUEST));
         return;   // skip this cycle; the fresh copy starts next cycle
     }
 
@@ -1838,6 +1853,16 @@ VdIpcCopy(
             return;
         }
 
+        // build 54: guard a producer that jumped more than a full ring ahead.
+        // The mirror slots between rp and wp were overwritten at least once, so
+        // copying them would feed torn/stale data into the Mic ring.  Discard
+        // the backlog and resync the read cursor to the writer head.
+        if (n > ringSize64)
+        {
+            InterlockedExchange64(&b->Shared->ReadPos, (LONGLONG)wp);
+            return;
+        }
+
         ULONG bytes = (ULONG)min(n, (ULONGLONG)VD_IPC_MAX_COPY);
         bytes -= (bytes % frameAlign);   // whole frames only
         if (bytes == 0)
@@ -1883,7 +1908,8 @@ VdNowHns(void)
 }
 
 // build 52: high-resolution timer callback (runs at DISPATCH_LEVEL).
-// Only signals m_IpcTick (part of CAdapterCommon, allocated from NonPagedPool).
+// Only signals the dedicated non-paged KEVENT allocated in Init (never part of
+// CAdapterCommon, so a late callback can never touch freed adapter memory).
 #pragma code_seg()
 static
 VOID
@@ -3639,7 +3665,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build53", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build54", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {

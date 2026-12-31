@@ -2,7 +2,7 @@
 ; BaiZe Audio WDM Virtual Audio Suite - Inno Setup script
 ;
 ; Bundles:
-;   1) BaiZe WDM Driver (build 50, test-signed)
+;   1) BaiZe WDM Driver (build 54, test-signed)
 ;   2) WDM-TO-VST.vst3 & VST-TO-WDM.vst3 (optional task, checked by default)
 ;   3) BaiZeControl.exe desktop console + desktop/start-menu shortcuts
 ;   4) BaiZeEndpointRenamer + set_default_format_com.ps1
@@ -440,6 +440,24 @@ begin
     Space + IntToStr(GetSelectedBits()) + '-bit PCM / ' + IntToStr(GetSelectedRate()) + ' Hz';
 end;
 
+procedure CleanupFailedInstall;
+begin
+  if WizardIsTaskSelected('installvst3') then
+  begin
+    DelTree(ExpandConstant('{commoncf64}\VST3\BaiZeAudio'), True, True, True);
+    DelTree(ExpandConstant('{commoncf64}\VST3\WDM-TO-VST.vst3'), True, True, True);
+    DelTree(ExpandConstant('{commoncf64}\VST3\VST-TO-WDM.vst3'), True, True, True);
+  end;
+  DeleteFile(ExpandConstant('{autodesktop}\白泽控制台 BaiZeControl.lnk'));
+  DeleteFile(ExpandConstant('{autoprograms}\BaiZe Audio\白泽控制台 BaiZeControl.lnk'));
+  DeleteFile(ExpandConstant('{autoprograms}\BaiZe Audio\卸载 BaiZe WDM 套装.lnk'));
+  RemoveDir(ExpandConstant('{autoprograms}\BaiZe Audio'));
+  DelTree(ExpandConstant('{app}'), True, True, True);
+  // Remove the Add/Remove Programs entry created for this failed install.
+  RegDeleteKeyIncludingSubkeys(HKLM,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B5A3E7F1-2C4D-4E8A-9B6F-1D2C3A4B5C6D}_is1');
+end;
+
 procedure RunInstall;
 var
   Params: String;
@@ -472,17 +490,24 @@ begin
                '• 若是首次开启“测试签名模式”：重启电脑后再运行一次本安装程序即可。',
                mbInformation, MB_OK);
     end
-    else if InstallResultCode = 3 then
-      MsgBox('检测到系统开启了 Secure Boot（安全启动），测试签名模式无法启用。' + #13#10 + #13#10 +
-             '请进入电脑 BIOS/UEFI 关闭 Secure Boot 后重试（或等待后续微软正式签名版）。',
-             mbError, MB_OK)
     else
-      MsgBox('驱动安装失败（退出码 ' + IntToStr(InstallResultCode) + '）。' + #13#10 +
-             '详细日志见 %TEMP%\baize_setup_install.log。',
-             mbError, MB_OK);
+    begin
+      if InstallResultCode = 3 then
+        MsgBox('检测到系统开启了 Secure Boot（安全启动），测试签名模式无法启用。' + #13#10 + #13#10 +
+               '请进入电脑 BIOS/UEFI 关闭 Secure Boot 后重试（或等待后续微软正式签名版）。',
+               mbError, MB_OK)
+      else
+        MsgBox('驱动安装失败（退出码 ' + IntToStr(InstallResultCode) + '）。' + #13#10 +
+               '详细日志见 %TEMP%\baize_setup_install.log。',
+               mbError, MB_OK);
+      CleanupFailedInstall;
+    end;
   end
   else
+  begin
     MsgBox('无法启动 PowerShell 安装脚本，请以管理员身份运行本安装程序。', mbError, MB_OK);
+    CleanupFailedInstall;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -605,8 +605,24 @@ private:
                 auto cur = currentBridgeShared();
                 if (cur && cur->isOpen())
                 {
-                    retryActive = false;
-                    continue;   // connected or waiting quietly on worker handshake
+                    if (cur->isReady())
+                    {
+                        retryActive = false;
+                        continue;   // connected
+                    }
+                    // Open but handshake not complete (or worker exited on a
+                    // refused header): surface the reason and rebuild after the
+                    // grace period instead of parking on it forever.
+                    const std::string why = cur->reasonText();
+                    if (!why.empty())
+                        setLastReason(why);
+                    if (elapsedMs() < kReadyGraceMs)
+                    {
+                        retryAt = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(kReadyGraceMs);
+                        retryActive = true;
+                        continue;
+                    }
                 }
             }
 
@@ -680,16 +696,22 @@ private:
             }
 
             const bool ready = next->isReady();
-            setLastReason(std::string());
-            wdmLog("  -> connected");
+            const std::string openReason = next->reasonText();
+            if (ready)
+                setLastReason(std::string());
+            else if (!openReason.empty())
+                setLastReason(openReason);
+            wdmLog("  -> %s", ready ? "connected"
+                                   : "open (waiting on worker handshake)");
             retainBridge(std::move(next));
 
             haveBuilt    = true;
             builtDevice  = name;
             retryDelayMs = kRetryFirstMs;
-            retryActive  = false;
-            if (!ready)
-                wdmLog("VST-TO-WDM: [%ls] open and waiting quietly on worker handshake", name.c_str());
+            if (ready)
+                retryActive = false;
+            else
+                armRetry("bridge open but not ready yet", true);
         }
     }
 

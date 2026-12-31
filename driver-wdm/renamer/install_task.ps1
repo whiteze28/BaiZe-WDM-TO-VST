@@ -58,17 +58,30 @@ if (-not $isAdmin) {
     Write-Host "  * the names will not be written (the property store needs admin)"
     Write-Host "  Re-run install_task.bat with 'Run as administrator'."
 } else {
+    # The interactive logon user may differ from this elevated process when a
+    # standard user supplied another administrator's UAC credentials.  Prefer
+    # the console/interactive user reported by Win32_ComputerSystem.
+    $taskUser = $null
+    try {
+        $csUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
+        if ($csUser) { $taskUser = [string]$csUser }
+    } catch { }
+    if (-not $taskUser) {
+        if ($env:USERDOMAIN) { $taskUser = "{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME }
+        else { $taskUser = $env:USERNAME }
+    }
+    Write-Host "Scheduled task user: $taskUser"
     try {
         $action    = New-ScheduledTaskAction -Execute $exe
-        $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $principal = New-ScheduledTaskPrincipal -UserId ("{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Highest
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $taskUser
+        $principal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
         $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 3) -MultipleInstances IgnoreNew
         Register-ScheduledTask -TaskName "BaiZeEndpointRenamer" `
                                -Action $action -Trigger $trigger -Principal $principal `
                                -Settings $settings `
                                -Description "Re-apply BaiZe WDM virtual-audio endpoint names after each boot." `
                                -Force | Out-Null
-        Write-Host "Scheduled task 'BaiZeEndpointRenamer' registered (AtLogOn, RunLevel Highest)."
+        Write-Host "Scheduled task 'BaiZeEndpointRenamer' registered for $taskUser (AtLogOn, RunLevel Highest)."
     } catch {
         Write-Host "Scheduled task registration failed: $($_.Exception.Message)"
     }

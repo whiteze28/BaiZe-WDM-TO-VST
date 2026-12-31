@@ -241,8 +241,14 @@ if ($failCount -gt 0) {
 Write-Host ('=' * 70) -ForegroundColor Green
 Write-Host '  卸载流程结束' -ForegroundColor Green
 Write-Host ('=' * 70) -ForegroundColor Green
-Info '如果是蓝屏后重启过来的：'
+Info '如果是从蓝屏后重启过来的：'
 Info '  1. 双击「抓蓝屏信息.bat」→ 生成 .\dumps\蓝屏报告.txt + *.dmp'
 Info '  2. 把整个 dumps 文件夹交给开发（有 dump 就能定位到具体函数）'
 Info '  3. 然后可以再运行一次「一键卸载.bat」把残留清干净'
+if ($needsReboot) {
+    Write-Host ('=' * 70) -ForegroundColor Yellow
+    Write-Host '  卸载已完成，但需要重启电脑使驱动清理彻底生效（退出码 2）' -ForegroundColor Yellow
+    Write-Host ('=' * 70) -ForegroundColor Yellow
+    exit 2
+}
 exit 0
