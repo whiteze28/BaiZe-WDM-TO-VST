@@ -5,8 +5,6 @@
 
 `BaiZe-WDM-TO-VST` 是一套专为 Windows 音频工作站（DAW）、直播推流与桌面音频路由打造的开源虚拟音频系统。它由 **Windows 内核 WDM WaveRT 虚拟声卡驱动**、**双向 VST3 桥接插件**（`WDM-TO-VST` / `VST-TO-WDM`）以及 **桌面控制台**（`BaiZeControl`）组成，提供 **4 组播放 + 4 组录制（共 8 条完全独立音频通道）**，无需修改系统或占用声卡独占模式即可把系统播放音实时送入 DAW 处理，并将 DAW 处理后的湿声回传给系统虚拟麦克风。
 
-> 产品展示页：[`showcase.html`](showcase.html) — 单文件 HTML，可直接在浏览器中打开。
-
 ---
 
 ## 核心特性
