@@ -19,6 +19,20 @@
 // Magic for the shared ring header ('WDSR').
 #define VD_SHARED_MAGIC 0x52534457UL
 
+// 1.2.34 / driver build 51 (audit #4): explicit session binding claim.  Must be
+// byte-identical to Source/Inc/loopback.h.  Before a fresh section's header is
+// initialised the creating plugin publishes a claim (session/pid/tick) so the
+// driver can pick the right session when several sessions hold same-named
+// sections; the driver replaces it with the real header and stores the owner
+// session in Version = 2 | (session << 16).
+#define VD_SHARED_CLAIM_MAGIC            0x434C4D52UL
+#define VD_SHARED_INIT_MAGIC             0x494E4954UL
+#define VD_SHARED_CLAIM_READY            0x434C4149UL
+#define VD_SHARED_VERSION_BASE           2UL
+#define VD_SHARED_VERSION_SESSION_SHIFT  16
+#define VD_SHARED_VERSION_SESSION(v)     (((ULONG)(v) >> VD_SHARED_VERSION_SESSION_SHIFT) & 0xFFFFUL)
+#define VD_SHARED_VERSION_MAKE(sid)      (VD_SHARED_VERSION_BASE | (((ULONG)(sid) & 0xFFFFUL) << VD_SHARED_VERSION_SESSION_SHIFT))
+
 // Direction flags the plugin writes into VD_SHARED_RING::Flags.  The driver's
 // bridge thread copies accordingly.  The direction occupies the low bits; the
 // upper bits are request bits that never change the direction value itself.

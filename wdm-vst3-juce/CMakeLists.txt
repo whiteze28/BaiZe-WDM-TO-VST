@@ -1,4 +1,26 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.35: fix VST-TO-WDM channel switching (1 -> 2 -> 1 stayed silent on the
+# first return).  retainBridge()'s async drain ran inside the 200 ms grace
+# window and never re-armed, so the retired Mic 1 bridge kept the
+# Local\BaiZeMicWriter_1 semaphore until the next switch; the new open then
+# failed with "Mic 1 already claimed by another VST-TO-WDM writer".  Both
+# processors now schedule a delayed re-drain (250 ms, re-arms while pending) and
+# the openWorker drains expired retired bridges before opening a new one.
+# 1.2.34 (paired with driver build 51, audit #4): explicit session binding.
+# Before the driver initialises a fresh mirror section the creating plugin now
+# publishes a claim (session id / pid / GetTickCount64) into the zero header via
+# an atomic Magic CAS; driver build 51 validates the claim against the
+# \Sessions\<n> directory it came from, prefers actively streaming sections then
+# the newest valid claim, hands idle cables over to another session after 3 s,
+# and stores the owner session in Version>>16.  Old plugins/drivers stay
+# compatible (no claim = path-derived session; high Version bits ignored).
+# 1.2.33: first-stage audit fixes from 待排查.txt (plugin side only; driver unchanged):
+#   #1 mFmt seqlock data race -- format snapshot fields are std::atomic now and
+#      publishers are serialised (no non-atomic object copied across threads).
+#   #2 processBlock allocation -- removed mSpare.resize() from both audio
+#      callbacks; oversized mono blocks degrade safely instead of allocating.
+#   #3 IPC single-writer fail-open -- CreateSemaphoreW failure now refuses the
+#      VST-TO-WDM writer open with a logged reason instead of continuing unguarded.
 # 1.2.9: the remaining code-audit defects, fixed in one pass.  Plugin side only --
 # the driver is untouched (build 32, .sys 78168 B / D12C5D2CA8CF7E80...).
 #   H2  processBlock no longer takes the bridge mutex (a UI device change or the
@@ -21,7 +43,7 @@ cmake_minimum_required(VERSION 3.15)
 #   M4  the plugin no longer zeros the driver's WritePos/ReadPos (a unilateral
 #       reset made the driver replay a whole ring = one burst of noise followed by
 #       silence).  It sets a reset REQUEST bit + bumps FormatSerial instead; the
-#       driver must reset the PAIR (implemented in driver common.cpp).
+#       driver must reset the PAIR -- DRIVER-SIDE WORK REQUIRED, see CLAUDE.md.
 #   M5  the mirror cache is mutex-protected and the direction bit is reference
 #       counted, so closing one instance can not clear another's direction.
 #   M6  both worker joins check WaitForSingleObject and leak the bridge instead of
@@ -52,7 +74,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.32 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.35 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)
@@ -110,7 +132,8 @@ juce_add_plugin(WDM-TO-VST
 # juce_generate_juce_header() call -- juce_add_plugin() does NOT do it.  Without
 # this the build dies with "C1083: cannot open include file: 'JuceHeader.h'" on
 # any tree that does not already happen to have the header (e.g. a fresh clone, or
-# after build/ was removed).
+# after build/ was removed).  This wires up the manual workaround documented in
+# 项目交接文档.md §4.4 permanently.
 juce_generate_juce_header(WDM-TO-VST)
 
 target_sources(WDM-TO-VST PRIVATE

@@ -198,6 +198,15 @@ typedef struct _VD_IPC_BRIDGE
     ULONG                CableIndex;   // 1..4
     ULONG                LastOpenDir;  // D2-2: candidate index (1-based) that worked last
     ULONG                ZombieStrikes;// consecutive dead-section polls while attached
+    // build 51 (audit #4): explicit session binding / ownership metadata.
+    ULONG                OwnerSession; // 1..16, 0 = legacy/global namespace
+    ULONG                OwnerPid;     // plugin process id from claim (0 unknown)
+    ULONGLONG            ClaimTick;    // plugin claim timestamp in ms (0 unknown)
+    ULONGLONG            LastActiveMs; // last time dir was READ/WRITE (ms since boot)
+    // build 51 (audit #6): per-bridge copy telemetry (IPC thread only).
+    ULONGLONG            StatCopyCount;
+    ULONGLONG            StatCopySumHns;
+    ULONGLONG            StatCopyMaxHns;
 } VD_IPC_BRIDGE;
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -251,6 +260,11 @@ class CAdapterCommon :
         VD_IPC_BRIDGE           m_Ipc[VD_IPC_BRIDGE_COUNT];
         KEVENT                  m_IpcStop;
         HANDLE                  m_IpcThread;
+        // build 52: high-resolution one-shot timer used to wake the IPC thread at
+        // true 2 ms / 8 ms cadence (Win10 2004+ quantizes KeWaitForSingleObject
+        // relative timeouts to the 15.6 ms system tick).
+        PEX_TIMER               m_IpcTimer;
+        KEVENT                  m_IpcTick;
 
         // D2-3 (2026-10-02): ONE non-paged 16 KB copy scratch for all eight
         // bridges (was 8 x 16 KB = 128 KB of permanently resident non-paged pool).
@@ -324,6 +338,23 @@ class CAdapterCommon :
         LONG                    m_IpcStatusFingerprint;
         LONG                    ComputeIpcStatusFingerprint(void);
         VOID                    PublishIpcStatusIfChanged(void);
+
+        // build 51 (audit #6): IPC wake / copy / ring-error telemetry.  Written
+        // ONLY by the IPC system thread (no interlocking needed), published as
+        // Parameters\IpcStats every ~10 s for diagnostics.
+        ULONGLONG               m_IpcStatWakeTotal;
+        ULONGLONG               m_IpcStatActiveWakes;
+        ULONGLONG               m_IpcStatIntervalSumHns;
+        ULONGLONG               m_IpcStatIntervalMaxHns;
+        ULONGLONG               m_IpcStatHist[14];
+        ULONGLONG               m_IpcStatCopyCount;
+        ULONGLONG               m_IpcStatCopySumHns;
+        ULONGLONG               m_IpcStatCopyMaxHns;
+        ULONGLONG               m_IpcStatLastPublishMs;
+        // build 52: high-resolution timer diagnostics (published in IpcStats).
+        ULONG                   m_IpcTimerWakes;
+        ULONG                   m_IpcTimerTimeouts;
+        VOID                    PublishIpcStatsToRegistry(void);
 
         // Write one endpoint's cached format into its bridge's mirror header and
         // bump FormatSerial (seqlock style for the plugin).
@@ -966,6 +997,237 @@ VdProbeActiveSessionMask(void)
     return mask;
 }
 
+//=============================================================================
+// build 51 (audit #4): explicit session binding.
+//
+// Candidates are inspected (header-only mapping) and scored:
+//   400  VD_SHARED_MAGIC header with direction READ/WRITE (active stream)
+//   300  fresh VD_SHARED_CLAIM_MAGIC claim (newest ClaimTick wins)
+//   100  VD_SHARED_MAGIC header with direction NONE (idle plugin)
+//    50  fresh / foreign header (plugin just created it, claim not ready yet)
+// The claimed session MUST equal the \Sessions\<n>\BaseNamedObjects directory it
+// was found in (mismatch is rejected).  For a VD_SHARED_MAGIC header the owner
+// session is read from Version>>16 (this build) or the directory (legacy
+// Version==2 headers).  wantActiveOnly is used by the idle-owner handoff probe:
+// only an actively streaming section or a fresh claim can take the cable over.
+//=============================================================================
+#define VD_IPC_CAND_FRESH      50
+#define VD_IPC_CAND_IDLE       100
+#define VD_IPC_CAND_CLAIM      300
+#define VD_IPC_CAND_ACTIVE     400
+
+static
+NTSTATUS
+VdIpcSelectSection(
+    _In_  const VD_IPC_BRIDGE* b,
+    _In_  ULONG activeSessionMask,
+    _In_  ULONG skipDirIndex,
+    _In_  BOOLEAN wantActiveOnly,
+    _Out_ HANDLE* outSection,
+    _Out_ ULONG* outDirIndex,
+    _Out_ ULONG* outOwnerSession,
+    _Out_ ULONG* outOwnerPid,
+    _Out_ ULONGLONG* outClaimTick
+)
+{
+    if (b == NULL || b->NamePrefix == NULL || outSection == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *outSection = NULL;
+    *outDirIndex = 0;
+    *outOwnerSession = 0;
+    *outOwnerPid = 0;
+    *outClaimTick = 0;
+
+    const ULONG lastDir = (b->LastOpenDir > 0 && b->LastOpenDir <= VD_IPC_OPEN_DIR_COUNT)
+                              ? (b->LastOpenDir - 1) : MAXULONG;
+    ULONG bestScore = 0;
+    ULONG bestDir = MAXULONG;
+    ULONG bestKind = 0;      // 1 = initialized header, 2 = claim
+    ULONGLONG bestTick = 0;
+
+    for (ULONG i = 0; i < VD_IPC_OPEN_DIR_COUNT; ++i)
+    {
+        if (i == skipDirIndex)
+        {
+            continue;
+        }
+        if (i < VD_IPC_SESSION_DIR_COUNT && (activeSessionMask & (1u << i)) == 0)
+        {
+            continue;
+        }
+
+        const ULONG candSession = (i < VD_IPC_SESSION_DIR_COUNT) ? (i + 1) : 0;
+        wchar_t full[VD_IPC_NAME_CHARS];
+        RtlStringCchPrintfW(full, VD_IPC_NAME_CHARS, L"%s%s%lu",
+                            kVdIpcOpenDirs[i], b->NamePrefix, b->CableIndex);
+
+        UNICODE_STRING nm;
+        RtlInitUnicodeString(&nm, full);
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &nm, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+        HANDLE h = NULL;
+        if (!NT_SUCCESS(ZwOpenSection(&h, SECTION_MAP_READ | SECTION_MAP_WRITE, &oa)))
+        {
+            continue;
+        }
+
+        const ULONGLONG maxSize = VdQuerySectionMaximumSize(h);
+        PVOID base = NULL;
+        if (maxSize < sizeof(VD_SHARED_RING) ||
+            !NT_SUCCESS(VdMapSectionIntoSystemProcess(h, sizeof(VD_SHARED_RING), &base)))
+        {
+            ZwClose(h);
+            continue;
+        }
+
+        const VD_SHARED_RING* hdr = (const VD_SHARED_RING*)base;
+        ULONG magic = 0, version = 0, subFormat = 0, flags = 0;
+        RtlCopyMemory(&magic, (const VOID*)&hdr->Magic, sizeof(magic));
+        RtlCopyMemory(&version, (const VOID*)&hdr->Version, sizeof(version));
+        RtlCopyMemory(&subFormat, (const VOID*)&hdr->SubFormat, sizeof(subFormat));
+        RtlCopyMemory(&flags, (const VOID*)&hdr->Flags, sizeof(flags));
+
+        ULONG kind = 0;
+        ULONG ownerSession = 0;
+        ULONG ownerPid = 0;
+        ULONGLONG claimTick = 0;
+        ULONG score = 0;
+        BOOLEAN valid = TRUE;
+
+        if (magic == VD_SHARED_CLAIM_MAGIC)
+        {
+            if (subFormat != VD_SHARED_CLAIM_READY)
+            {
+                valid = FALSE;      // plugin still writing the claim; retry
+            }
+            else
+            {
+                // Fields are written BEFORE SubFormat=READY (InterlockedExchange
+                // is a full barrier) -- order our reads after observing READY.
+                KeMemoryBarrier();
+                ULONG sessionField = 0, pidField = 0;
+                LONGLONG claimTicks = 0;
+                RtlCopyMemory(&sessionField, (const VOID*)&hdr->SampleRate, sizeof(sessionField));
+                RtlCopyMemory(&pidField, (const VOID*)&hdr->Channels, sizeof(pidField));
+                RtlCopyMemory(&claimTicks, (const VOID*)&hdr->WritePos, sizeof(claimTicks));
+                if (sessionField == 0 || sessionField > VD_IPC_SESSION_DIR_COUNT ||
+                    pidField == 0 || claimTicks <= 0 ||
+                    (candSession != 0 && sessionField != candSession))
+                {
+                    valid = FALSE;  // invalid / cross-session claim -> reject
+                }
+                else
+                {
+                    kind = 2;
+                    ownerSession = sessionField;
+                    ownerPid = pidField;
+                    claimTick = (ULONGLONG)claimTicks;
+                    score = VD_IPC_CAND_CLAIM;
+                }
+            }
+        }
+        else if (magic == VD_SHARED_INIT_MAGIC)
+        {
+            valid = FALSE;          // driver mid-init
+        }
+        else if (magic == VD_SHARED_MAGIC)
+        {
+            const ULONG verBase = version & 0xFFFFUL;
+            const ULONG verSession = VD_SHARED_VERSION_SESSION(version);
+            if (verBase < VD_SHARED_VERSION_BASE ||
+                (verSession != 0 && candSession != 0 && verSession != candSession))
+            {
+                valid = FALSE;
+            }
+            else
+            {
+                kind = 1;
+                ownerSession = (verSession != 0) ? verSession : candSession;
+                const ULONG dir = flags & VD_IPC_DIR_MASK;
+                score = (dir == VD_IPC_DIR_READ || dir == VD_IPC_DIR_WRITE)
+                            ? VD_IPC_CAND_ACTIVE : VD_IPC_CAND_IDLE;
+            }
+        }
+        else
+        {
+            // Magic==0: fresh section (an older plugin may never claim) or an
+            // unknown header the map path will overwrite.  Lowest priority.
+            kind = 3;
+            ownerSession = candSession;
+            score = VD_IPC_CAND_FRESH;
+        }
+
+        VdUnmapSectionFromSystemProcess(base);
+
+        if (!valid ||
+            (wantActiveOnly && !(score == VD_IPC_CAND_ACTIVE || score == VD_IPC_CAND_CLAIM)))
+        {
+            ZwClose(h);
+            continue;
+        }
+
+        BOOLEAN take = FALSE;
+        if (*outSection == NULL)
+        {
+            take = TRUE;
+        }
+        else if (score != bestScore)
+        {
+            take = (score > bestScore);
+        }
+        else if (kind == 2 && bestKind == 2)
+        {
+            if (claimTick != bestTick)
+            {
+                take = (claimTick > bestTick);
+            }
+            else
+            {
+                take = (i < bestDir);
+            }
+        }
+        else
+        {
+            const BOOLEAN isLast = (i == lastDir);
+            const BOOLEAN bestIsLast = (bestDir == lastDir);
+            if (isLast != bestIsLast)
+            {
+                take = isLast;
+            }
+            else
+            {
+                take = (i < bestDir);
+            }
+        }
+
+        if (take)
+        {
+            if (*outSection != NULL)
+            {
+                ZwClose(*outSection);
+            }
+            *outSection = h;
+            *outDirIndex = i;
+            *outOwnerSession = ownerSession;
+            *outOwnerPid = ownerPid;
+            *outClaimTick = claimTick;
+            bestScore = score;
+            bestDir = i;
+            bestKind = kind;
+            bestTick = claimTick;
+        }
+        else
+        {
+            ZwClose(h);
+        }
+    }
+
+    return (*outSection != NULL) ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 NTSTATUS
 VdIpcOpenExisting(
     _Inout_ VD_IPC_BRIDGE* b,
@@ -977,41 +1239,32 @@ VdIpcOpenExisting(
         return STATUS_INVALID_PARAMETER;
     }
 
-    wchar_t full[VD_IPC_NAME_CHARS];
+    // build 51 (audit #4): scan all active session directories, validate claims
+    // and pick the active/newest owner instead of blindly taking the first hit.
+    HANDLE section = NULL;
+    ULONG dirIndex = 0;
+    ULONG ownerSession = 0;
+    ULONG ownerPid = 0;
+    ULONGLONG claimTick = 0;
 
-    // D2-2 + P-2 (build 48): try LastOpenDir first, then only probe Sessions 1..16
-    // present in activeSessionMask plus global fallbacks.
-    ULONG start = (b->LastOpenDir > 0 && b->LastOpenDir <= VD_IPC_OPEN_DIR_COUNT)
-                      ? (b->LastOpenDir - 1)
-                      : 0;
-
-    for (ULONG n = 0; n < VD_IPC_OPEN_DIR_COUNT; ++n)
+    NTSTATUS status = VdIpcSelectSection(b, activeSessionMask, MAXULONG, FALSE,
+                                         &section, &dirIndex, &ownerSession,
+                                         &ownerPid, &claimTick);
+    if (!NT_SUCCESS(status) || section == NULL)
     {
-        const ULONG i = (start + n) % VD_IPC_OPEN_DIR_COUNT;
-        if (i < VD_IPC_SESSION_DIR_COUNT && (activeSessionMask & (1u << i)) == 0)
-        {
-            continue;
-        }
-
-        RtlStringCchPrintfW(full, VD_IPC_NAME_CHARS, L"%s%s%lu",
-                            kVdIpcOpenDirs[i], b->NamePrefix, b->CableIndex);
-
-        UNICODE_STRING nm;
-        RtlInitUnicodeString(&nm, full);
-        OBJECT_ATTRIBUTES oa;
-        InitializeObjectAttributes(&oa, &nm, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-
-        HANDLE h = NULL;
-        NTSTATUS status = ZwOpenSection(&h, SECTION_MAP_READ | SECTION_MAP_WRITE, &oa);
-        if (NT_SUCCESS(status))
-        {
-            b->Section = h;
-            b->LastOpenDir = i + 1;
-            DPF(D_TERSE, ("VdIpcOpenExisting: '%ls' opened (candidate %lu)", full, i));
-            return STATUS_SUCCESS;
-        }
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    b->Section = section;
+    b->LastOpenDir = dirIndex + 1;
+    b->OwnerSession = ownerSession;
+    b->OwnerPid = ownerPid;
+    b->ClaimTick = claimTick;
+    b->LastActiveMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+
+    DPF(D_TERSE, ("VdIpcOpenExisting: dir %lu opened (session %lu, pid %lu, tick %I64u)",
+                  dirIndex, ownerSession, ownerPid, claimTick));
+    return STATUS_SUCCESS;
 }
 //=============================================================================
 // Open + validate + map one bridge's mirror section.  MUST run on the IPC system
@@ -1047,6 +1300,11 @@ VdIpcDropSection(
     b->LastRingPos = 0;
     b->LastDir = 0;
     b->ZombieStrikes = 0;
+    // build 51 (audit #4): clear ownership metadata so IpcStatus ses= reflects
+    // only currently bound bridges (diagnostics, also drives fingerprint).
+    b->OwnerSession = 0;
+    b->OwnerPid = 0;
+    b->ClaimTick = 0;
     if (b->Section != NULL)
     {
         ZwClose(b->Section);
@@ -1130,7 +1388,43 @@ VdIpcMapBridge(
 
     if (magic != VD_SHARED_MAGIC)
     {
-        // Fresh object: nobody owns the header yet, so lay down a clean one.
+        // build 51 (audit #4): take exclusive ownership of a non-initialized
+        // header with an atomic CAS BEFORE touching any field.  This makes the
+        // plugin's claim CAS (0 -> CLAIM) and our fresh-header initialisation
+        // mutually exclusive: either the plugin wins and we retry once its claim
+        // is READY, or we win and the plugin's CAS fails so it never writes into
+        // our header.
+        if (magic == VD_SHARED_CLAIM_MAGIC)
+        {
+            ULONG sub = 0;
+            RtlCopyMemory(&sub, &b->Shared->SubFormat, sizeof(sub));
+            if (sub != VD_SHARED_CLAIM_READY ||
+                InterlockedCompareExchange((volatile LONG*)&b->Shared->Magic,
+                                           (LONG)VD_SHARED_INIT_MAGIC,
+                                           (LONG)VD_SHARED_CLAIM_MAGIC) != (LONG)VD_SHARED_CLAIM_MAGIC)
+            {
+                VdIpcDropSection(b);
+                return STATUS_RETRY;
+            }
+        }
+        else if (magic == VD_SHARED_INIT_MAGIC)
+        {
+            VdIpcDropSection(b);
+            return STATUS_RETRY;
+        }
+        else
+        {
+            if (InterlockedCompareExchange((volatile LONG*)&b->Shared->Magic,
+                                           (LONG)VD_SHARED_INIT_MAGIC,
+                                           (LONG)magic) != (LONG)magic)
+            {
+                VdIpcDropSection(b);
+                return STATUS_RETRY;
+            }
+        }
+
+        // Fresh object (Magic == VD_SHARED_INIT_MAGIC): we own the header now,
+        // lay down a clean one.
         //
         // build 37 (silent after a device switch in the plugin): the plugin
         // declares its direction (Flags & VD_IPC_DIR_MASK) the moment it maps
@@ -1147,8 +1441,9 @@ VdIpcMapBridge(
         const ULONG declaredDir = declaredFlags & VD_IPC_DIR_MASK;
 
         RtlZeroMemory(base, required);
-        b->Shared->Magic         = VD_SHARED_MAGIC;
-        b->Shared->Version       = 2;
+        // build 51 (audit #4): encode the owning session in the high 16 bits of
+        // Version (low 16 bits stay 2).  The old plugin accepts any Version>=2.
+        b->Shared->Version       = VD_SHARED_VERSION_MAKE(b->OwnerSession);
         b->Shared->SampleRate    = 48000;
         b->Shared->Channels      = 2;
         b->Shared->BitsPerSample = 24;
@@ -1164,6 +1459,11 @@ VdIpcMapBridge(
                                : VD_IPC_DIR_NONE;
 
         b->LastRingPos           = 0;
+
+        // Publish Magic LAST (with a full barrier): plugins only trust a header
+        // whose fields are already initialised.
+        KeMemoryBarrier();
+        InterlockedExchange((volatile LONG*)&b->Shared->Magic, (LONG)VD_SHARED_MAGIC);
     }
 
     // ---- D1-2: force every field the copy loop depends on ----------------
@@ -1172,7 +1472,7 @@ VdIpcMapBridge(
     // a memory-safety problem, not a cosmetic one.  The driver therefore does
     // not "trust and repair": it overwrites the layout fields with its own
     // values and only validates what a user-mode producer legitimately sets.
-    b->Shared->Version  = 2;
+    b->Shared->Version  = VD_SHARED_VERSION_MAKE(b->OwnerSession);
     b->Shared->RingSize = ringSize;
 
     const ULONG channels = b->Shared->Channels;
@@ -1203,6 +1503,8 @@ VdIpcMapBridge(
     InterlockedExchange64(&b->Shared->ReadPos, 0);
 
     b->LastRingPos = 0;
+    // build 51: idle-owner switch clock starts at mapping time.
+    b->LastActiveMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
 
     // build 11 (Q16 gain) + build 20 note: b->LastDir deliberately stays 0 so
     // the first copy cycle resyncs the streams.
@@ -1537,6 +1839,63 @@ VdIpcCopy(
     }
 }
 
+// build 51 (audit #6): QPC -> 100 ns units.  Non-paged: called from the bridge
+// thread every cycle; also used for copy-duration accounting.
+static
+ULONGLONG
+VdNowHns(void)
+{
+    LARGE_INTEGER freq;
+    LARGE_INTEGER pc = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0 || pc.QuadPart <= 0)
+    {
+        return 0;
+    }
+    const ULONGLONG f = (ULONGLONG)freq.QuadPart;
+    const ULONGLONG c = (ULONGLONG)pc.QuadPart;
+    return (c / f) * 10000000ULL + ((c % f) * 10000000ULL) / f;
+}
+
+// build 52: high-resolution timer callback (runs at DISPATCH_LEVEL).
+// Only signals m_IpcTick (part of CAdapterCommon, allocated from NonPagedPool).
+#pragma code_seg()
+static
+VOID
+VdIpcTimerCallback(
+    _In_     PEX_TIMER Timer,
+    _In_opt_ PVOID     Context
+)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    if (Context != NULL)
+    {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+// Histogram bucket of a wake interval.  14 buckets by upper bound (us):
+// 500,1000,1500,2000,3000,5000,8000,10000,15000,20000,30000,50000,100000,>=100ms.
+static
+ULONG
+VdIpcWakeHistBucket(_In_ ULONGLONG Hns)
+{
+    const ULONGLONG us = Hns / 10ULL;
+    if (us < 500ULL)    return 0;
+    if (us < 1000ULL)   return 1;
+    if (us < 1500ULL)   return 2;
+    if (us < 2000ULL)   return 3;
+    if (us < 3000ULL)   return 4;
+    if (us < 5000ULL)   return 5;
+    if (us < 8000ULL)   return 6;
+    if (us < 10000ULL)  return 7;
+    if (us < 15000ULL)  return 8;
+    if (us < 20000ULL)  return 9;
+    if (us < 30000ULL)  return 10;
+    if (us < 50000ULL)  return 11;
+    if (us < 100000ULL) return 12;
+    return 13;
+}
+
 // The bridge thread: every ~2ms, copy all bridges (4 Play rings + 4 Mic rings
 // since build 10).  Stops on m_IpcStop.
 VOID
@@ -1566,6 +1925,8 @@ VdIpcThreadProc(
 
     ULONGLONG idleMs = 0;
     ULONGLONG lastTick100ns = KeQueryInterruptTime();
+    ULONGLONG lastWakeHns = 0;
+    ULONG     prevStepMs = 0;
 
     for (;;)
     {
@@ -1573,12 +1934,13 @@ VdIpcThreadProc(
         //   - active audio / dirty format / direction change -> 2 ms (VD_IPC_COPY_MS)
         //   - plugins attached, silent >= 1 s                -> 8 ms (stays < 15 ms jitter depth)
         //   - zero plugins mapped                            -> 50 ms (VD_IPC_IDLE_MS)
+        const ULONGLONG loopNowMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
         const BOOLEAN dirtyPending = (InterlockedCompareExchange(&common->m_EpFormatDirtyMask, 0, 0) != 0);
         BOOLEAN anyDir = FALSE;
         BOOLEAN anyTraffic = dirtyPending;
         for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
         {
-            const VD_IPC_BRIDGE* b = &common->m_Ipc[i];
+            VD_IPC_BRIDGE* b = &common->m_Ipc[i];
             if (b->Shared == NULL)
             {
                 continue;
@@ -1586,8 +1948,15 @@ VdIpcThreadProc(
             const ULONG dir = b->Shared->Flags & VD_IPC_DIR_MASK;
             if (dir == VD_IPC_DIR_NONE)
             {
+                if (b->LastActiveMs == 0)
+                {
+                    b->LastActiveMs = loopNowMs;
+                }
                 continue;
             }
+            // build 51 (audit #4): track when this owner was last active so the
+            // retry round can hand the cable to another session after 3 s idle.
+            b->LastActiveMs = loopNowMs;
             anyDir = TRUE;
             if (dir != b->LastDir || (b->Shared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
             {
@@ -1614,13 +1983,91 @@ VdIpcThreadProc(
                                      : ((idleMs < 1000ULL) ? VD_IPC_COPY_MS : 8UL);
         delay.QuadPart = -10000LL * (LONGLONG)stepMs;
 
-        if (KeWaitForSingleObject(&common->m_IpcStop, Executive, KernelMode,
-                                  FALSE, &delay) != STATUS_TIMEOUT)
+        // build 52: on Win10 2004+ KeWaitForSingleObject relative timeouts are
+        // quantized to the 15.6 ms system tick.  For active/silent cadences
+        // (<=8 ms) arm the high-resolution one-shot ExTimer and wait on either
+        // the stop event or the timer callback's tick event.  The 50 ms idle
+        // path (no plugin attached) stays on the plain wait so no high-res
+        // timer is armed while idle.
+        BOOLEAN stopRequested = FALSE;
+        if (common->m_IpcTimer != NULL && stepMs <= 8UL)
+        {
+            EXT_SET_PARAMETERS setParams;
+            ExInitializeSetTimerParameters(&setParams);
+
+            LARGE_INTEGER safetyDelay;
+            safetyDelay.QuadPart = -10000LL * (LONGLONG)(stepMs + 20UL);
+
+            KeClearEvent(&common->m_IpcTick);
+            // ExSetTimer's BOOLEAN return reports whether the timer was ALREADY
+            // pending before this call -- FALSE is the normal "armed now" result
+            // (it is not a success/failure flag).  DueTime MUST be negative
+            // (relative) for EX_TIMER_HIGH_RESOLUTION and Period MUST be >= 0.
+            (void)ExSetTimer(common->m_IpcTimer, -10000LL * (LONGLONG)stepMs, 0, &setParams);
+
+            PVOID waitObjs[2] = { &common->m_IpcStop, &common->m_IpcTick };
+            const NTSTATUS ws = KeWaitForMultipleObjects(
+                2, waitObjs, WaitAny, Executive, KernelMode, FALSE, &safetyDelay, NULL);
+            ExCancelTimer(common->m_IpcTimer, NULL);
+
+            if (ws == STATUS_WAIT_1)
+            {
+                common->m_IpcTimerWakes++;
+            }
+            else if (ws == STATUS_TIMEOUT)
+            {
+                common->m_IpcTimerTimeouts++;
+            }
+            else
+            {
+                // STATUS_WAIT_0 (m_IpcStop signaled) or unexpected status
+                stopRequested = TRUE;
+            }
+        }
+        else
+        {
+            if (KeWaitForSingleObject(&common->m_IpcStop, Executive, KernelMode,
+                                      FALSE, &delay) != STATUS_TIMEOUT)
+            {
+                stopRequested = TRUE;
+            }
+        }
+
+        if (stopRequested)
         {
             break;
         }
 
+        // build 51 (audit #6): actual wake interval (QPC), recorded only while
+        // the previous cycle was on the active 2 ms cadence (drops idle sleeps).
+        const ULONGLONG wakeHns = VdNowHns();
+        if (lastWakeHns != 0 && wakeHns > lastWakeHns)
+        {
+            const ULONGLONG deltaHns = wakeHns - lastWakeHns;
+            common->m_IpcStatWakeTotal++;
+            if (prevStepMs == VD_IPC_COPY_MS)
+            {
+                common->m_IpcStatActiveWakes++;
+                common->m_IpcStatIntervalSumHns += deltaHns;
+                if (deltaHns > common->m_IpcStatIntervalMaxHns)
+                {
+                    common->m_IpcStatIntervalMaxHns = deltaHns;
+                }
+                const ULONG bucket = VdIpcWakeHistBucket(deltaHns);
+                if (bucket < 14)
+                {
+                    common->m_IpcStatHist[bucket]++;
+                }
+            }
+        }
+        if (wakeHns != 0)
+        {
+            lastWakeHns = wakeHns;
+        }
+        prevStepMs = stepMs;
+
         const ULONGLONG now100ns = KeQueryInterruptTime();
+        const ULONGLONG nowMs = now100ns / 10000ULL;
         const ULONG elapsedMs = (now100ns > lastTick100ns)
             ? (ULONG)(((now100ns - lastTick100ns) / 10000ULL) > 60000ULL ? 60000ULL : ((now100ns - lastTick100ns) / 10000ULL))
             : stepMs;
@@ -1660,6 +2107,51 @@ VdIpcThreadProc(
                     else
                     {
                         b->ZombieStrikes = 0;
+
+                        // build 51 (audit #4): active-session handoff.  If this
+                        // cable's current owner has been idle (direction NONE)
+                        // for >= 3 s, probe the OTHER sessions; a fresh claim or
+                        // an actively streaming section there takes over.
+                        const ULONG dirNow = b->Shared->Flags & VD_IPC_DIR_MASK;
+                        if (dirNow != VD_IPC_DIR_NONE)
+                        {
+                            b->LastActiveMs = nowMs;
+                        }
+                        else if (b->LastActiveMs == 0)
+                        {
+                            b->LastActiveMs = nowMs;
+                        }
+                        else if (nowMs >= b->LastActiveMs &&
+                                 (nowMs - b->LastActiveMs) >= 3000ULL)
+                        {
+                            common->m_ActiveSessionMask = VdProbeActiveSessionMask();
+                            HANDLE newSec = NULL;
+                            ULONG newDir = 0, newOwner = 0, newPid = 0;
+                            ULONGLONG newTick = 0;
+                            const ULONG skip = (b->LastOpenDir > 0) ? (b->LastOpenDir - 1) : MAXULONG;
+                            if (NT_SUCCESS(VdIpcSelectSection(b, common->m_ActiveSessionMask, skip, TRUE,
+                                                              &newSec, &newDir, &newOwner, &newPid, &newTick)) &&
+                                newSec != NULL)
+                            {
+                                VdIpcDropSection(b);
+                                b->Section = newSec;
+                                b->LastOpenDir = newDir + 1;
+                                b->OwnerSession = newOwner;
+                                b->OwnerPid = newPid;
+                                b->ClaimTick = newTick;
+                                b->ZombieStrikes = 0;
+                                NTSTATUS switchStatus = VdIpcMapBridge(b, common->m_ActiveSessionMask);
+                                common->m_IpcMapStatus[i] = (LONG)switchStatus;
+                                if (!NT_SUCCESS(switchStatus))
+                                {
+                                    needOpen = TRUE;
+                                }
+                            }
+                            else if (newSec != NULL)
+                            {
+                                ZwClose(newSec);
+                            }
+                        }
                     }
                 }
                 else if (b->Shared == NULL)
@@ -1685,11 +2177,47 @@ VdIpcThreadProc(
             // which bridges are mapped (and/or the NTSTATUS of a failed one), so
             // re-publish the human-readable state whenever it really changed.
             common->PublishIpcStatusIfChanged();
+
+            // build 51 (audit #6): publish the telemetry block every 10 s.
+            if (common->m_IpcStatLastPublishMs == 0 ||
+                (nowMs >= common->m_IpcStatLastPublishMs &&
+                 (nowMs - common->m_IpcStatLastPublishMs) >= 10000ULL))
+            {
+                common->m_IpcStatLastPublishMs = nowMs;
+                common->PublishIpcStatsToRegistry();
+            }
         }
 
         for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
         {
-            VdIpcCopy(&common->m_Ipc[i]);
+            VD_IPC_BRIDGE* b = &common->m_Ipc[i];
+            if (b->Shared != NULL)
+            {
+                // Only measure cycles that actually have a declared direction
+                // (idle/no-op calls would otherwise dominate the average).
+                const ULONG dirForStats = b->Shared->Flags & VD_IPC_DIR_MASK;
+                const ULONGLONG copyStartHns =
+                    (dirForStats == VD_IPC_DIR_READ || dirForStats == VD_IPC_DIR_WRITE)
+                        ? VdNowHns() : 0;
+                VdIpcCopy(b);
+                const ULONGLONG copyEndHns = (copyStartHns != 0) ? VdNowHns() : 0;
+                if (copyStartHns != 0 && copyEndHns > copyStartHns)
+                {
+                    const ULONGLONG copyDurHns = copyEndHns - copyStartHns;
+                    b->StatCopyCount++;
+                    b->StatCopySumHns += copyDurHns;
+                    if (copyDurHns > b->StatCopyMaxHns)
+                    {
+                        b->StatCopyMaxHns = copyDurHns;
+                    }
+                    common->m_IpcStatCopyCount++;
+                    common->m_IpcStatCopySumHns += copyDurHns;
+                    if (copyDurHns > common->m_IpcStatCopyMaxHns)
+                    {
+                        common->m_IpcStatCopyMaxHns = copyDurHns;
+                    }
+                }
+            }
             common->PublishEndpointFormat(i);   // no-op unless a format changed
         }
     }
@@ -1833,6 +2361,18 @@ Return Value:
 
         ZwClose(m_IpcThread);
         m_IpcThread = NULL;
+    }
+
+    // build 52: Cancel = TRUE, Wait = TRUE waits for any in-flight DISPATCH_LEVEL
+    // callback to finish before releasing the timer object (~CAdapterCommon runs
+    // at PASSIVE_LEVEL).  If the worker refused to stop, leak the timer (P2-8).
+    if (m_IpcTimer != NULL)
+    {
+        if (threadStopped)
+        {
+            ExDeleteTimer(m_IpcTimer, TRUE, TRUE, NULL);
+        }
+        m_IpcTimer = NULL;
     }
 
     if (!threadStopped)
@@ -2019,6 +2559,22 @@ Return Value:
     m_IpcStatusPublished    = FALSE;
     m_IpcStatusFingerprint  = 0;
 
+    // build 51 (audit #6): zero the IPC telemetry before the IPC thread starts.
+    m_IpcStatWakeTotal          = 0;
+    m_IpcStatActiveWakes        = 0;
+    m_IpcStatIntervalSumHns     = 0;
+    m_IpcStatIntervalMaxHns     = 0;
+    RtlZeroMemory(m_IpcStatHist, sizeof(m_IpcStatHist));
+    m_IpcStatCopyCount          = 0;
+    m_IpcStatCopySumHns         = 0;
+    m_IpcStatCopyMaxHns         = 0;
+    m_IpcStatLastPublishMs      = 0;
+
+    // build 52: high-resolution timer wake telemetry (safe if Init fails early).
+    m_IpcTimer                  = NULL;
+    m_IpcTimerWakes             = 0;
+    m_IpcTimerTimeouts          = 0;
+
     //
     // Get the PDO.
     //
@@ -2101,6 +2657,16 @@ Return Value:
     InitIpcBridges();
 
     KeInitializeEvent(&m_IpcStop, NotificationEvent, FALSE);
+    KeInitializeEvent(&m_IpcTick, NotificationEvent, FALSE);
+
+    // build 52: non-fatal; if allocation fails the IPC thread falls back to the
+    // old tick-based KeWaitForSingleObject waits.
+    m_IpcTimer = ExAllocateTimer(VdIpcTimerCallback, &m_IpcTick, EX_TIMER_HIGH_RESOLUTION);
+    if (m_IpcTimer == NULL)
+    {
+        DPF(D_ERROR, ("CAdapterCommon::Init: ExAllocateTimer failed -- IPC falls back to tick waits"));
+    }
+
     ntStatus = PsCreateSystemThread(&m_IpcThread, THREAD_ALL_ACCESS, NULL, NULL,
                                     NULL, VdIpcThreadProc, this);
     if (!NT_SUCCESS(ntStatus))
@@ -2973,6 +3539,9 @@ CAdapterCommon::ComputeIpcStatusFingerprint(void)
         // but the error code -- refreshes the report too.
         fp = (fp * 33u) ^ (ULONG)m_IpcCreateStatus[i];
         fp = (fp * 33u) ^ (ULONG)m_IpcMapStatus[i];
+        // build 51 (audit #4): owner session / pid changes refresh IpcStatus.
+        fp = (fp * 33u) ^ m_Ipc[i].OwnerSession;
+        fp = (fp * 33u) ^ m_Ipc[i].OwnerPid;
     }
 
     return (LONG)fp;
@@ -3013,7 +3582,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build50", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build52", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
@@ -3044,6 +3613,13 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
         }
         WCHAR part[16];
         RtlStringCchPrintfW(part, 16, L"%08lx", mappedMask);
+        RtlStringCchCatW(text, 512, part);
+    }
+    RtlStringCchCatW(text, 512, L" ses=");
+    for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
+    {
+        WCHAR part[16];
+        RtlStringCchPrintfW(part, 16, L"%s%lu", (i == 0) ? L"" : L",", m_Ipc[i].OwnerSession);
         RtlStringCchCatW(text, 512, part);
     }
     RtlStringCchCatW(text, 512, L" name1=");
@@ -3092,6 +3668,127 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // touches these two fields, so no interlocking is required.
     m_IpcStatusFingerprint = ComputeIpcStatusFingerprint();
     m_IpcStatusPublished   = TRUE;
+}
+
+//=============================================================================
+// build 51 (audit #6): publish the IPC wake/copy/audio-error telemetry block to
+// Parameters\IpcStats (REG_SZ).  Called by the IPC thread about every 10 s.
+// Only that thread writes the telemetry fields; snapshots are read here on the
+// same thread, so no locking is required.
+//=============================================================================
+#pragma code_seg("PAGE")
+VOID
+CAdapterCommon::PublishIpcStatsToRegistry(void)
+{
+    PAGED_CODE();
+
+    WCHAR text[1024];
+    text[0] = L'\0';
+
+    const ULONGLONG active = m_IpcStatActiveWakes;
+    const ULONGLONG avgUs = active ? ((m_IpcStatIntervalSumHns / active) / 10ULL) : 0;
+    const ULONGLONG maxUs = m_IpcStatIntervalMaxHns / 10ULL;
+
+    static const ULONG histBoundUs[14] =
+    {
+        500, 1000, 1500, 2000, 3000, 5000, 8000,
+        10000, 15000, 20000, 30000, 50000, 100000, 999999
+    };
+
+    ULONGLONG p95Us = 0, p99Us = 0;
+    if (active > 0)
+    {
+        const ULONGLONG need95 = (active * 95ULL + 99ULL) / 100ULL;
+        const ULONGLONG need99 = (active * 99ULL + 99ULL) / 100ULL;
+        ULONGLONG cum = 0;
+        BOOLEAN got95 = FALSE, got99 = FALSE;
+        for (ULONG k = 0; k < 14; ++k)
+        {
+            cum += m_IpcStatHist[k];
+            if (!got95 && cum >= need95)
+            {
+                p95Us = histBoundUs[k];
+                got95 = TRUE;
+            }
+            if (!got99 && cum >= need99)
+            {
+                p99Us = histBoundUs[k];
+                got99 = TRUE;
+            }
+        }
+        if (!got95) { p95Us = histBoundUs[13]; }
+        if (!got99) { p99Us = histBoundUs[13]; }
+    }
+
+    const ULONGLONG copyAvgUs = m_IpcStatCopyCount
+        ? ((m_IpcStatCopySumHns / m_IpcStatCopyCount) / 10ULL) : 0;
+    const ULONGLONG copyMaxUs = m_IpcStatCopyMaxHns / 10ULL;
+
+    // Ring overflow / underrun totals across all eight rings (4 Play + 4 Mic).
+    PCLoopbackRingBuffer rings[VD_IPC_BRIDGE_COUNT] =
+    {
+        &m_PlayRing1, &m_PlayRing2, &m_PlayRing3, &m_PlayRing4,
+        &m_MicRing1,  &m_MicRing2,  &m_MicRing3,  &m_MicRing4
+    };
+    ULONG ovfEvents = 0, undEvents = 0;
+    ULONGLONG ovfBytes = 0, undBytes = 0;
+    for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
+    {
+        ULONG oe = 0, ue = 0;
+        ULONGLONG ob = 0, ub = 0;
+        rings[i]->GetAudioErrorStats(&oe, &ob, &ue, &ub);
+        ovfEvents += oe;
+        ovfBytes += ob;
+        undEvents += ue;
+        undBytes += ub;
+    }
+
+    RtlStringCchPrintfW(text, RTL_NUMBER_OF(text),
+        L"wake=%I64u active=%I64u avg_us=%I64u max_us=%I64u p95_us=%I64u p99_us=%I64u hist=",
+        m_IpcStatWakeTotal, active, avgUs, maxUs, p95Us, p99Us);
+    for (ULONG k = 0; k < 14; ++k)
+    {
+        WCHAR part[32];
+        RtlStringCchPrintfW(part, RTL_NUMBER_OF(part), L"%s%I64u",
+                            (k == 0) ? L"" : L",", m_IpcStatHist[k]);
+        RtlStringCchCatW(text, RTL_NUMBER_OF(text), part);
+    }
+
+    WCHAR tail[512];
+    RtlStringCchPrintfW(tail, RTL_NUMBER_OF(tail),
+        L" copy=%I64u copy_avg_us=%I64u copy_max_us=%I64u ovf=%lu ovf_bytes=%I64u und=%lu und_bytes=%I64u tmr=%d,%lu,%lu",
+        m_IpcStatCopyCount, copyAvgUs, copyMaxUs,
+        ovfEvents, ovfBytes, undEvents, undBytes,
+        (m_IpcTimer != NULL) ? 1 : 0, m_IpcTimerWakes, m_IpcTimerTimeouts);
+    RtlStringCchCatW(text, RTL_NUMBER_OF(text), tail);
+
+    UNICODE_STRING keyName;
+    RtlInitUnicodeString(&keyName,
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\BaiZeWdmDriver\\Parameters");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    HANDLE hKey = NULL;
+    NTSTATUS status = ZwOpenKey(&hKey, KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(status))
+    {
+        ULONG disposition = 0;
+        status = ZwCreateKey(&hKey, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition);
+    }
+    if (!NT_SUCCESS(status))
+    {
+        return;
+    }
+
+    UNICODE_STRING valueName;
+    RtlInitUnicodeString(&valueName, L"IpcStats");
+    size_t len = 0;
+    if (NT_SUCCESS(RtlStringCchLengthW(text, RTL_NUMBER_OF(text), &len)))
+    {
+        ZwSetValueKey(hKey, &valueName, 0, REG_SZ, (PVOID)text,
+                      (ULONG)((len + 1) * sizeof(WCHAR)));
+    }
+    ZwClose(hKey);
 }
 
 //=============================================================================
@@ -3179,7 +3876,8 @@ CAdapterCommon::PublishEndpointFormat(_In_ ULONG BridgeIndex)
     b->Shared->BitsPerSample = bits;
     b->Shared->BlockAlign    = align;
     b->Shared->SubFormat     = sub;
-    b->Shared->Version       = 2;
+    // build 51 (audit #4): keep the owner-session bits when publishing a format.
+    b->Shared->Version       = VD_SHARED_VERSION_MAKE(b->OwnerSession);
 
     InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);   // even: consistent
     // NOTE (D1-12): no "m_EpFormatDirty[BridgeIndex] = 0" here any more -- the

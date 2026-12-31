@@ -58,6 +58,25 @@ Abstract:
 // Magic for the shared ring header ('WDSR').
 #define VD_SHARED_MAGIC 0x52534457UL
 
+// build 51 / plugin 1.2.34 (audit #4): explicit session binding claim.
+// While the section is still fresh (Magic == 0) the plugin that created it
+// CAS-claims the header to VD_SHARED_CLAIM_MAGIC, fills SampleRate=sessionId /
+// Channels=pid / WritePos=GetTickCount64() and finally publishes SubFormat =
+// VD_SHARED_CLAIM_READY.  The driver inspects all candidate sessions, validates
+// claimed session == directory session, prefers an actively streaming section
+// then the newest valid claim, and replaces the header with the real one where
+// Version carries the owner session: Version = 2 | (session << 16).  An old
+// plugin simply never claims (Magic stays 0); an old driver treats any
+// non-VD_SHARED_MAGIC header as fresh and initialises it.
+// **Must stay byte-identical to wdm-vst3-juce/vd_ipc.h.**
+#define VD_SHARED_CLAIM_MAGIC            0x434C4D52UL
+#define VD_SHARED_INIT_MAGIC             0x494E4954UL
+#define VD_SHARED_CLAIM_READY            0x434C4149UL
+#define VD_SHARED_VERSION_BASE           2UL
+#define VD_SHARED_VERSION_SESSION_SHIFT  16
+#define VD_SHARED_VERSION_SESSION(v)     (((ULONG)(v) >> VD_SHARED_VERSION_SESSION_SHIFT) & 0xFFFFUL)
+#define VD_SHARED_VERSION_MAKE(sid)      (VD_SHARED_VERSION_BASE | (((ULONG)(sid) & 0xFFFFUL) << VD_SHARED_VERSION_SESSION_SHIFT))
+
 // LEAF name prefixes for the per-cable user-mode mirror sections -- the DIRECTORY
 // part is supplied by the candidate list in VdIpcCreateBridge, which tries
 // \Sessions\1\BaseNamedObjects\, \Sessions\2\..., \BaseNamedObjects\ and
@@ -148,7 +167,11 @@ public:
           m_ullWritePos(0),
           m_ullReadPos(0),
           m_ulBlockAlign(6),      // 24-bit stereo (the historical default)
-          m_bInitialized(FALSE)
+          m_bInitialized(FALSE),
+          m_ulOverflowEvents(0),
+          m_ullOverflowDropBytes(0),
+          m_ulUnderrunEvents(0),
+          m_ullUnderrunZeroBytes(0)
     {
         KeInitializeSpinLock(&m_SpinLock);
     }
@@ -202,6 +225,10 @@ public:
         m_ulMask = size - 1;
         m_ullWritePos = 0;
         m_ullReadPos = 0;
+        m_ulOverflowEvents = 0;
+        m_ullOverflowDropBytes = 0;
+        m_ulUnderrunEvents = 0;
+        m_ullUnderrunZeroBytes = 0;
         m_bInitialized = TRUE;
 
         return ntStatus;
@@ -308,6 +335,14 @@ public:
                 ullOverflow = ullStored;
             }
             m_ullReadPos += ullOverflow;
+            if (ullOverflow > 0)
+            {
+                m_ullOverflowDropBytes += ullOverflow;
+                if (m_ulOverflowEvents != MAXULONG)
+                {
+                    m_ulOverflowEvents++;
+                }
+            }
         }
 
         const ULONG offset = (ULONG)(m_ullWritePos & ulMask);
@@ -409,8 +444,32 @@ public:
         if (toCopy < Bytes)
         {
             RtlZeroMemory(pData + toCopy, Bytes - toCopy);
+            m_ullUnderrunZeroBytes += (ULONGLONG)(Bytes - toCopy);
+            if (m_ulUnderrunEvents != MAXULONG)
+            {
+                m_ulUnderrunEvents++;
+            }
         }
 
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+    // build 51 (audit #6): cumulative overflow / underrun telemetry.  Updated
+    // under the ring spinlock from the DPCs; sampled at PASSIVE by the IPC
+    // thread for the IpcStats registry report.
+    VOID GetAudioErrorStats(
+        _Out_opt_ ULONG*     OverflowEvents,
+        _Out_opt_ ULONGLONG* OverflowBytes,
+        _Out_opt_ ULONG*     UnderrunEvents,
+        _Out_opt_ ULONGLONG* UnderrunBytes
+    )
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+        if (OverflowEvents != NULL) { *OverflowEvents = m_ulOverflowEvents; }
+        if (OverflowBytes  != NULL) { *OverflowBytes  = m_ullOverflowDropBytes; }
+        if (UnderrunEvents != NULL) { *UnderrunEvents = m_ulUnderrunEvents; }
+        if (UnderrunBytes  != NULL) { *UnderrunBytes  = m_ullUnderrunZeroBytes; }
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
 
@@ -423,6 +482,11 @@ private:
     ULONG          m_ulBlockAlign;// Bytes per frame of the attached stream.
     KSPIN_LOCK     m_SpinLock;
     BOOLEAN        m_bInitialized;
+    // build 51 (audit #6) audio error telemetry (guarded by m_SpinLock).
+    ULONG          m_ulOverflowEvents;
+    ULONGLONG      m_ullOverflowDropBytes;
+    ULONG          m_ulUnderrunEvents;
+    ULONGLONG      m_ullUnderrunZeroBytes;
 };
 
 typedef CLoopbackRingBuffer *PCLoopbackRingBuffer;

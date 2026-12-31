@@ -162,13 +162,17 @@ public:
         for (int ch = useChans; ch < 2; ++ch)
         {
             // readFrames always renders two channels; give the missing ones a
-            // scratch so they are still well-defined (and silent).
+            // scratch so they are still well-defined (and silent).  The scratch
+            // is preallocated in the constructor / prepareToPlay: NEVER resize()
+            // in the audio callback (1.2.33 audit #2).  If the host hands us a
+            // mono block larger than anything prepared, degrade to silence.
             if (mSpare.size() < static_cast<size_t>(frames))
             {
-                try { mSpare.resize(static_cast<size_t>(frames), 0.0f); }
-                catch (const std::bad_alloc&) { buffer.clear(); updateMeter(buffer); return; }
+                buffer.clear();
+                updateMeter(buffer);
+                return;
             }
-            std::memset(mSpare.data(), 0, static_cast<size_t>(frames) * 4);
+            std::memset(mSpare.data(), 0, static_cast<size_t>(frames) * sizeof(float));
             mPtrs[static_cast<size_t>(ch)] = mSpare.data();
         }
 
@@ -437,7 +441,31 @@ private:
             }))
         {
             drainRetired(false);
+            return;
         }
+        // 1.2.35: same delayed re-drain as VST-TO-WDM -- the immediate async
+        // callback runs before the 200 ms grace window expires, so old bridges
+        // were only ever freed by the next channel switch.
+        scheduleDelayedDrain();
+    }
+
+    // 1.2.35: one delayed drain after the 200 ms grace window; re-arms while any
+    // retired bridge is still pending.  Message thread only, alive-guarded.
+    void scheduleDelayedDrain()
+    {
+        auto alive = mAlive;
+        juce::Timer::callAfterDelay(250, [this, alive] {
+            if (!alive->load(std::memory_order_acquire))
+                return;
+            drainRetired(false);
+            bool pending = false;
+            {
+                std::lock_guard<std::mutex> lk(mRetiredMutex);
+                pending = !mRetired.empty();
+            }
+            if (pending)
+                scheduleDelayedDrain();
+        });
     }
 
     // Alias kept for readability at the call sites that mean "drop everything".
@@ -678,6 +706,9 @@ private:
 
             // ---- attempt the open --------------------------------------------
             const bool loopback = (mode == WdmMode::WasapiExclusive);
+            // 1.2.35: reclaim retired bridges already past the grace window so
+            // switching back to a channel does not reuse stale resources.
+            drainRetired(false);
             auto next = std::make_shared<WdmCapture>();
             next->setHostSampleRate(static_cast<int>(mSampleRate.load(std::memory_order_acquire)));
             next->prepare(mMaxBlock.load());

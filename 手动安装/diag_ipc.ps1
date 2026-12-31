@@ -98,6 +98,20 @@ try {
     Say "     (读不到: 驱动还没上报过 —— 可能装的是 build 18 及更早, 或者设备没重启)"
 }
 
+# build 51: IPC 唤醒间隔 / 搬运耗时 / 环形缓冲溢出欠载统计
+Say ""
+Say "[1c] IPC 性能统计（注册表 Parameters\IpcStats，驱动 build 51+ 每 10 秒刷新）"
+try {
+    $regStatsPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\BaiZeWdmDriver\Parameters'
+    if (-not (Test-Path $regStatsPath)) { $regStatsPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\VirtualAudioDriver\Parameters' }
+    $stat = (Get-ItemProperty -Path $regStatsPath -Name IpcStats -ErrorAction Stop).IpcStats
+    Say ("     " + $stat)
+    Say "     active=2ms 活跃周期唤醒样本数  avg/max/p95/p99_us=唤醒间隔统计  copy_max_us=单次搬运最大耗时"
+    Say "     ovf/und=8 路环形缓冲溢出/欠载事件数  ses=8 个桥当前绑定的 Session 号"
+} catch {
+    Say "     (读不到: 驱动可能早于 build 51，或尚未到达首次 10 秒刷新)"
+}
+
 # ---------------------------------------------------------------- 2) section
 Say ""
 Say "[2] IPC 共享内存 section 是否存在"

@@ -126,12 +126,16 @@ public:
                                                                      : nullptr;
                 for (int ch = useChans; ch < 2; ++ch)
                 {
+                    // 1.2.33 (audit #2): never resize() in the audio callback.
+                    // If the preallocated scratch cannot cover an oversized mono
+                    // block, leave the missing channel null so writeFrames() is
+                    // skipped for this block (safe degradation, no allocation).
                     if (mSpare.size() < static_cast<size_t>(frames))
                     {
-                        try { mSpare.resize(static_cast<size_t>(frames), 0.0f); }
-                        catch (const std::bad_alloc&) { mPtrs[static_cast<size_t>(ch)] = nullptr; break; }
+                        mPtrs[static_cast<size_t>(ch)] = nullptr;
+                        break;
                     }
-                    std::memset(mSpare.data(), 0, static_cast<size_t>(frames) * 4);
+                    std::memset(mSpare.data(), 0, static_cast<size_t>(frames) * sizeof(float));
                     mPtrs[static_cast<size_t>(ch)] = mSpare.data();
                 }
                 if (mPtrs[0] != nullptr && mPtrs[1] != nullptr)
@@ -362,7 +366,36 @@ private:
             }))
         {
             drainRetired(false);
+            return;
         }
+        // 1.2.35 (channel-switch fix): the async callback above runs inside the
+        // 200 ms grace window, frees nothing and is never re-run.  The retired
+        // bridge therefore kept its `Local\BaiZeMicN` writer semaphore until the
+        // NEXT channel switch, so a 1 -> 2 -> 1 click failed with "Mic 1 already
+        // claimed by another VST-TO-WDM writer" and stayed silent.  Keep one
+        // delayed drain scheduled until the retired list is empty.
+        scheduleDelayedDrain();
+    }
+
+    // 1.2.35: one delayed drain after the 200 ms grace window; re-arms itself
+    // while any retired bridge is still waiting (e.g. an active processBlock or
+    // a host with a slow message loop).  Runs on the message thread; guarded by
+    // the alive flag because the host may destroy the processor meanwhile.
+    void scheduleDelayedDrain()
+    {
+        auto alive = mAlive;
+        juce::Timer::callAfterDelay(250, [this, alive] {
+            if (!alive->load(std::memory_order_acquire))
+                return;
+            drainRetired(false);
+            bool pending = false;
+            {
+                std::lock_guard<std::mutex> lk(mRetiredMutex);
+                pending = !mRetired.empty();
+            }
+            if (pending)
+                scheduleDelayedDrain();
+        });
     }
 
     void retire(std::shared_ptr<WdmRender> next) { retainBridge(std::move(next)); }
@@ -582,6 +615,11 @@ private:
             // cable's MIC ring directly through the shared-memory bridge
             // (section "Local\BaiZeMicN").  Always IPC, whatever the UI says.
             wdmLog("VST-TO-WDM: selected mic=[%ls] -> IPC direct write (mic ring)", name.c_str());
+            // 1.2.35: reclaim any retired bridge that is already past the grace
+            // window before trying to acquire the Mic writer semaphore.  Without
+            // this, a quick 1 -> 2 -> 1 switch collides with our OWN retired Mic 1
+            // bridge (its worker still holds the semaphore) and open() fails.
+            drainRetired(false);
             auto next = std::make_shared<WdmRender>();
             next->setHostSampleRate(static_cast<int>(mSampleRate.load(std::memory_order_acquire)));
             next->prepare(mMaxBlock.load());

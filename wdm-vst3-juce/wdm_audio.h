@@ -381,12 +381,21 @@ protected:
     // M6: set when the worker refused to stop and the bridge was leaked on purpose.
     std::atomic<bool> mLeaked{ false };
 
-    // ---- M3: format snapshot ------------------------------------------------
-    // Single-writer (open / worker) seqlock: write the sequence (odd), the POD,
-    // the sequence again (even).  Readers retry while the sequence is odd or
-    // changed, and fall back to the last value they read.
+    // ---- M3: format snapshot (1.2.33 data-race fix) --------------------------
+    // The old seqlock wrapped a NON-atomic WdmFormatSnapshot (mFmt) copied by
+    // assignment while the worker published it -- that is still a C++ data race
+    // (UB / torn fields).  Every field is now its own std::atomic, written
+    // between the odd/even sequence stores.  Publishers are serialised by
+    // mFmtWriteMutex (worker threads only, never the audio callback); readers
+    // stay lock-free and retry while the sequence is odd or changed.
     std::atomic<unsigned>   mFmtSeq{ 0 };
-    WdmFormatSnapshot       mFmt;
+    std::atomic<int>        mFmtSampleRate{ 0 };
+    std::atomic<int>        mFmtChannels{ 0 };
+    std::atomic<int>        mFmtBits{ 0 };
+    std::atomic<int>        mFmtBlockAlign{ 0 };
+    std::atomic<int>        mFmtIsFloat{ 0 };
+    std::atomic<int>        mFmtBytesPerFrame{ 0 };
+    std::mutex              mFmtWriteMutex;
 
     // ---- build 12: host-rate adaptation -------------------------------------
     // The endpoint may run at any rate from 44.1 to 192 kHz (driver build 12),

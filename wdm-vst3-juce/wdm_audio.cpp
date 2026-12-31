@@ -1470,12 +1470,21 @@ WdmBridge::~WdmBridge()
 //------------------------------------------------------------------------------
 void WdmBridge::publishFormat(const WdmFormatSnapshot& fmt)
 {
-    const unsigned seq = mFmtSeq.load(std::memory_order_relaxed);
-    WdmFormatSnapshot published = fmt;
-    published.sequence = (seq >> 1) + 1u;
-    mFmtSeq.store(seq + 1, std::memory_order_release);   // odd: update in progress
-    mFmt = published;                                    // non-atomic POD
-    mFmtSeq.store(seq + 2, std::memory_order_release);   // even: consistent
+    // 1.2.33 (audit #1): the snapshot used to be a non-atomic POD copied while
+    // readers copied it too (data race / UB even with the sequence word).  All
+    // fields are atomic now; a mutex serialises publishers (worker threads only,
+    // never the audio callback).
+    std::lock_guard<std::mutex> lk(mFmtWriteMutex);
+    const unsigned seq  = mFmtSeq.load(std::memory_order_relaxed);
+    const unsigned base = seq & ~1u;                      // always start even
+    mFmtSeq.store(base + 1u, std::memory_order_release);  // odd: update in progress
+    mFmtSampleRate.store(fmt.sampleRate, std::memory_order_relaxed);
+    mFmtChannels.store(fmt.channels, std::memory_order_relaxed);
+    mFmtBits.store(fmt.bits, std::memory_order_relaxed);
+    mFmtBlockAlign.store(fmt.blockAlign, std::memory_order_relaxed);
+    mFmtIsFloat.store(fmt.isFloat, std::memory_order_relaxed);
+    mFmtBytesPerFrame.store(fmt.bytesPerFrame, std::memory_order_relaxed);
+    mFmtSeq.store(base + 2u, std::memory_order_release);  // even: consistent
 }
 
 WdmFormatSnapshot WdmBridge::fmtSnapshot() const
@@ -1486,15 +1495,23 @@ WdmFormatSnapshot WdmBridge::fmtSnapshot() const
         const unsigned before = mFmtSeq.load(std::memory_order_acquire);
         if (before & 1u)
             continue;                                    // writer in progress
-        out = mFmt;
+        out.sampleRate    = mFmtSampleRate.load(std::memory_order_relaxed);
+        out.channels      = mFmtChannels.load(std::memory_order_relaxed);
+        out.bits          = mFmtBits.load(std::memory_order_relaxed);
+        out.blockAlign    = mFmtBlockAlign.load(std::memory_order_relaxed);
+        out.isFloat       = mFmtIsFloat.load(std::memory_order_relaxed);
+        out.bytesPerFrame = mFmtBytesPerFrame.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (mFmtSeq.load(std::memory_order_acquire) == before)
+        {
+            out.sequence = before >> 1;
             return out;
+        }
     }
-    // Never observed a stable snapshot (only possible while a writer publishes
-    // back to back).  Return the last read -- it is at least a single value, and
-    // every consumer re-checks valid() before using it.
-    return out;
+    // Never observed a stable snapshot (practically impossible: publishes are
+    // rare and short).  Return an all-zero snapshot -- valid() rejects it --
+    // instead of a possibly inconsistent mix of two formats.
+    return WdmFormatSnapshot{};
 }
 
 void WdmBridge::setReason(const char* fmt, ...)
@@ -1709,17 +1726,31 @@ bool WdmBridge::open(const wchar_t* deviceName, bool capture, WdmMode mode,
             wchar_t semName[64];
             swprintf_s(semName, 64, L"Local\\BaiZeMicWriter_%d", cable);
             HANDLE hSem = CreateSemaphoreW(nullptr, 1, 1, semName);
-            if (hSem != nullptr)
+            if (hSem == nullptr)
             {
-                if (WaitForSingleObject(hSem, 0) != WAIT_OBJECT_0)
-                {
-                    CloseHandle(hSem);
-                    wdmLog("  IPC: Mic %d already claimed by another VST-TO-WDM writer", cable);
-                    setReason("Mic %d \xe5\xb7\xb2\xe8\xa2\xab\xe5\x8f\xa6\xe4\xb8\x80\xe8\xb7\xaf VST-TO-WDM \xe5\x8d\xa0\xe7\x94\xa8\xef\xbc\x8c\xe8\xaf\xb7\xe6\x94\xb9\xe9\x80\x89\xe5\x85\xb6\xe4\xbb\x96\xe9\x80\x9a\xe9\x81\x93", cable);
-                    return false;
-                }
-                mIpcWriterSem = hSem;
+                // 1.2.33 (audit #3): fail CLOSED.  The semaphore is the only
+                // single-writer guard for one Mic channel; silently continuing
+                // after a creation failure let two VST-TO-WDM instances write
+                // the same ring.  Refuse the connection with a clear reason.
+                const DWORD err = GetLastError();
+                wdmLog("  IPC: CreateSemaphoreW(%ls) failed 0x%08lx -- refusing writer open",
+                       semName, err);
+                setReason("IPC Mic %d writer guard unavailable (CreateSemaphoreW failed 0x%08lx)",
+                          cable, err);
+                return false;
             }
+            const DWORD waitRc = WaitForSingleObject(hSem, 0);
+            if (waitRc != WAIT_OBJECT_0)
+            {
+                const DWORD waitErr = GetLastError();
+                CloseHandle(hSem);
+                wdmLog("  IPC: Mic %d writer claim failed (wait=%lu, err=%lu)%s", cable,
+                       (unsigned long)waitRc, (unsigned long)waitErr,
+                       (waitRc == WAIT_TIMEOUT) ? " -- already claimed by another VST-TO-WDM writer" : "");
+                setReason("Mic %d \xe5\xb7\xb2\xe8\xa2\xab\xe5\x8f\xa6\xe4\xb8\x80\xe8\xb7\xaf VST-TO-WDM \xe5\x8d\xa0\xe7\x94\xa8\xef\xbc\x8c\xe8\xaf\xb7\xe6\x94\xb9\xe9\x80\x89\xe5\x85\xb6\xe4\xbb\x96\xe9\x80\x9a\xe9\x81\x93", cable);
+                return false;
+            }
+            mIpcWriterSem = hSem;
         }
 
         // Direction decides WHICH ring we talk to (build 10 / plugin 1.1.0):
@@ -1843,6 +1874,49 @@ bool WdmBridge::open(const wchar_t* deviceName, bool capture, WdmMode mode,
         mIpcShared = reinterpret_cast<VD_SHARED_RING*>(mIpcBase);
         mIpcMirror = mIpcBase + sizeof(VD_SHARED_RING);
         mIpcReadPos = 0;
+
+        // 1.2.34 (audit #4): if this section is still fresh (Magic == 0), publish
+        // an ownership claim (session id, pid, tick) so the driver can pick the
+        // right session when several sessions hold same-named sections.  The CAS
+        // on Magic guarantees we never write into a header the driver (or a
+        // sibling instance) already owns.  Driver build 51 consumes the claim and
+        // replaces the header with the real VD_SHARED_RING header (encoding the
+        // owner session in Version>>16); an older driver ignores the claim.
+        // SubFormat=READY is published last (full barrier).  Preserve any
+        // direction bits a sibling instance already declared in Flags.
+        if (mIpcShared->Magic == 0)
+        {
+            DWORD claimPid = GetCurrentProcessId();
+            DWORD claimSid = 0;
+            if (ProcessIdToSessionId(claimPid, &claimSid) &&
+                claimSid >= 1 && claimSid <= 16)
+            {
+                volatile LONG* magic = reinterpret_cast<volatile LONG*>(&mIpcShared->Magic);
+                if (InterlockedCompareExchange(magic,
+                                               static_cast<LONG>(VD_SHARED_CLAIM_MAGIC), 0) == 0)
+                {
+                    const ULONG declaredDir =
+                        static_cast<ULONG>(InterlockedCompareExchange(
+                            reinterpret_cast<volatile LONG*>(&mIpcShared->Flags), 0, 0)) &
+                        VD_IPC_DIR_MASK;
+                    mIpcShared->Version       = VD_SHARED_VERSION_BASE;
+                    mIpcShared->SampleRate    = claimSid;
+                    mIpcShared->Channels      = claimPid;
+                    mIpcShared->BitsPerSample = 0;
+                    mIpcShared->BlockAlign    = 0;
+                    mIpcShared->RingSize      = 0;
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&mIpcShared->Flags),
+                                        static_cast<LONG>(declaredDir));
+                    mIpcShared->WritePos      = static_cast<LONGLONG>(GetTickCount64());
+                    mIpcShared->ReadPos       = 0;
+                    mIpcShared->FormatSerial  = 0;
+                    mIpcShared->SubFormat     = 0;
+                    MemoryBarrier();
+                    InterlockedExchange(reinterpret_cast<volatile LONG*>(&mIpcShared->SubFormat),
+                                        static_cast<LONG>(VD_SHARED_CLAIM_READY));
+                }
+            }
+        }
 
         // H4: record how much WE mapped/probed.  Everything that comes out of the
         // shared header is validated against this and can never exceed it.
@@ -2385,7 +2459,9 @@ bool WdmBridge::validateIpcHeader(WdmFormatSnapshot& out)
         setReason("IPC bad magic 0x%08lx (driver not attached)", mIpcShared->Magic);
         return false;
     }
-    if (mIpcShared->Version < 2)
+    // The high 16 bits of Version carry the owner session (driver build 51);
+    // only the low 16 bits are the real header version (>= 2).
+    if ((mIpcShared->Version & 0xFFFFu) < VD_SHARED_VERSION_BASE)
     {
         // Version 1 headers have no FormatSerial/SubFormat; the driver stopped
         // producing them in build 12, and guessing a format from a v1 header is
