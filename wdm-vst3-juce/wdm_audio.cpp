@@ -3777,6 +3777,7 @@ bool WdmRender::open(const wchar_t* deviceName, WdmMode mode)
 
 void WdmRender::close()
 {
+    std::lock_guard<std::mutex> lk(mLifecycleMutex);
     InterlockedExchange(&mRun, 0);
 
     // P0-3 (1.2.12): see the WdmCapture::close() note -- a second close() must
@@ -3828,6 +3829,7 @@ void WdmRender::teardown()
 // the audio-thread grace period; only its worker and writer guard are released.
 bool WdmRender::stopWorkerAndReleaseWriter()
 {
+    std::lock_guard<std::mutex> lk(mLifecycleMutex);
     InterlockedExchange(&mRun, 0);
     if (mLeaked.load(std::memory_order_acquire))
         return false;
@@ -3849,6 +3851,11 @@ bool WdmRender::stopWorkerAndReleaseWriter()
             return false;
         }
     }
+    // build 56: never leave a published bridge looking online after its worker
+    // has been stopped.  If the replacement open() fails, audio callbacks return
+    // silence instead of queueing into a ring nobody drains.
+    mReady.store(false, std::memory_order_release);
+    mOpen.store(false, std::memory_order_release);
     if (mIpcWriterSem != nullptr)
     {
         ReleaseSemaphore(mIpcWriterSem, 1, nullptr);

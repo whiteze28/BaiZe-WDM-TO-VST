@@ -1,4 +1,11 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.38: second-review fixes:
+#   - WdmRender lifecycle mutex serialises stopWorkerAndReleaseWriter()/close()
+#     (prevents double CloseHandle/ReleaseSemaphore) and marks bridge offline.
+#   - openWorker retryGaveUp stops 500 ms reconnect loop after the 30 s budget;
+#     health tick only after a bridge was actually ready; WASAPI fallback
+#     ipcRecheck wakes every 500 ms to detect a dead fallback immediately.
+#   - kReadyGraceMs 2500 covers the driver's capped 1 s open backoff.
 # 1.2.37: performance/stability report fixes:
 #   - WASAPI worker fatal errors (DEVICE_INVALIDATED / service restart) now
 #     clear mOpen/mReady and exit; openWorker health-ticks and reconnects.
@@ -93,7 +100,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.37 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.38 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)

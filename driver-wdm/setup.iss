@@ -2,7 +2,7 @@
 ; BaiZe Audio WDM Virtual Audio Suite - Inno Setup script
 ;
 ; Bundles:
-;   1) BaiZe WDM Driver (build 55, test-signed)
+;   1) BaiZe WDM Driver (build 56, test-signed)
 ;   2) WDM-TO-VST.vst3 & VST-TO-WDM.vst3 (optional task, checked by default)
 ;   3) BaiZeControl.exe desktop console + desktop/start-menu shortcuts
 ;   4) BaiZeEndpointRenamer + set_default_format_com.ps1

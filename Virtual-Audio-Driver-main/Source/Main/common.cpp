@@ -2164,8 +2164,8 @@ VdIpcThreadProc(
 
         // build 48/55: retry unmapped bridges + drop zombie sections whose user-mode
         // host has exited (~1500 ms idle, ~400 ms active).  Unmapped bridges now
-        // back off individually while another channel is active (500 ms -> 1 s ->
-        // 2 s cap) and idle-owner handoff probes are throttled to 2 s per bridge;
+        // back off individually while another channel is active (500 ms -> 1 s cap)
+        // and idle-owner handoff probes are throttled to 2 s per bridge;
         // this avoids rescanning all 16 session directories every 400 ms.
         openRetryMs += elapsedMs;
         const ULONG retryPeriodMs = anyDir ? 400 : 1500;
@@ -2301,12 +2301,12 @@ VdIpcThreadProc(
                         }
                         else if (anyDir)
                         {
+                            // build 56: cap at 1 s so the worst retry gap
+                            // (400 ms poll + 1 s) stays below plugin kReadyGraceMs.
                             if (b->OpenBackoffMs == 0)
                                 b->OpenBackoffMs = 500;
-                            else if (b->OpenBackoffMs < 1000)
-                                b->OpenBackoffMs = 1000;
                             else
-                                b->OpenBackoffMs = 2000;
+                                b->OpenBackoffMs = 1000;
                             b->NextOpenAttemptMs = nowMs + b->OpenBackoffMs;
                         }
                     }
@@ -3801,7 +3801,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build55", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build56", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {

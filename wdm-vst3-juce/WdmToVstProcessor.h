@@ -117,9 +117,6 @@ public:
             ++mOpenRequestGen;
         }
         retire(nullptr);
-        // build 55: asynchronous drain; never block the host's configuration
-        // thread for up to kThreadJoinTimeoutMs.
-        scheduleDelayedDrain();
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer,
@@ -570,7 +567,8 @@ private:
         constexpr int kRetryFirstMs  = 200;     // first retry delay
         constexpr int kRetryMaxMs    = 5000;    // backoff cap
         constexpr int kRetryBudgetMs = 30000;   // keep retrying a request this long
-        constexpr int kReadyGraceMs  = 1500;    // "open but not ready" grace period
+        // build 56: must exceed the driver's max unmapped-bridge retry gap.
+        constexpr int kReadyGraceMs  = 2500;    // "open but not ready" grace period
         // 1.2.15: while the bridge runs on the WASAPI fallback although IPC was
         // requested, re-check IPC this often.  A failed re-check backs off -- it
         // must never replace a working bridge.
@@ -579,6 +577,8 @@ private:
 
         uint64_t servedGen    = 0;              // generation currently being served
         bool     retryActive  = false;          // a retry/watch deadline is armed
+        bool     retryGaveUp  = false;          // 30 s budget exhausted -> wait for new request
+        bool     bridgeWasHealthy = false;      // published bridge reached ready
         int      retryDelayMs = kRetryFirstMs;
         std::chrono::steady_clock::time_point retryAt;
         std::chrono::steady_clock::time_point requestStart =
@@ -598,6 +598,7 @@ private:
         {
             // ---- wait for work: a new generation, or a retry deadline --------
             OpenRequest req;
+            bool healthTick = false;
             {
                 std::unique_lock<std::mutex> lk(mOpenMutex);
                 for (;;)
@@ -608,26 +609,46 @@ private:
                     {
                         // Take the generation and the content IN THE SAME LOCK: no
                         // request can slip between "observed" and "consumed".
-                        servedGen    = mOpenRequestGen;
-                        retryActive  = false;
-                        ipcRecheck   = false;
-                        retryDelayMs = kRetryFirstMs;
-                        requestStart = std::chrono::steady_clock::now();
+                        servedGen        = mOpenRequestGen;
+                        retryActive      = false;
+                        retryGaveUp      = false;
+                        bridgeWasHealthy = false;
+                        ipcRecheck       = false;
+                        retryDelayMs     = kRetryFirstMs;
+                        requestStart     = std::chrono::steady_clock::now();
                         break;
                     }
                     if (!retryActive)
                     {
-                        if (!haveBuilt || mOpenPaused)
+                        if (!haveBuilt || mOpenPaused || !bridgeWasHealthy || retryGaveUp)
                         {
                             mOpenCv.wait(lk);
                             continue;
                         }
-                        // build 55: periodic health tick (reconnects a dead
-                        // WASAPI worker without a new request).
+                        // build 55/56: health tick only for a bridge that actually
+                        // reached ready; after a 30 s budget give-up wait for a
+                        // new request instead of rebuilding forever every 500 ms.
                         if (mOpenCv.wait_for(lk, std::chrono::milliseconds(500)) ==
                             std::cv_status::timeout)
+                        {
+                            healthTick = true;
                             break;
+                        }
                         continue;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (ipcRecheck && now < retryAt)
+                    {
+                        const auto stepAt = now + std::chrono::milliseconds(500);
+                        if (stepAt < retryAt)
+                        {
+                            if (mOpenCv.wait_until(lk, stepAt) == std::cv_status::timeout)
+                            {
+                                healthTick = true;
+                                break;
+                            }
+                            continue;
+                        }
                     }
                     if (mOpenCv.wait_until(lk, retryAt) == std::cv_status::timeout)
                         break;                    // same request, one more attempt
@@ -640,6 +661,35 @@ private:
                     continue;
                 }
                 req = mOpenReq;
+            }
+
+            if (healthTick)
+            {
+                auto cur = currentBridgeShared();
+                if (retryActive && ipcRecheck)
+                {
+                    if (cur && cur->isOpen())
+                        continue;   // fallback still alive; keep the re-check deadline
+                    // fallback died during the 30 s re-check cooldown: reconnect now
+                    retryActive      = false;
+                    retryGaveUp      = false;
+                    bridgeWasHealthy = false;
+                    ipcRecheck       = false;
+                    retryDelayMs     = kRetryFirstMs;
+                    requestStart     = std::chrono::steady_clock::now();
+                }
+                else
+                {
+                    if (cur && cur->isOpen() && cur->isReady())
+                        continue;   // still healthy; keep watching
+                    // healthy bridge died unexpectedly -> fresh 30 s budget
+                    retryActive      = false;
+                    retryGaveUp      = false;
+                    bridgeWasHealthy = false;
+                    ipcRecheck       = false;
+                    retryDelayMs     = kRetryFirstMs;
+                    requestStart     = std::chrono::steady_clock::now();
+                }
             }
 
             const WdmMode mode = effectiveMode(req.mode);
@@ -666,6 +716,8 @@ private:
                 if (elapsedMs() + delayMs > kRetryBudgetMs)
                 {
                     retryActive = false;
+                    retryGaveUp = true;
+                    bridgeWasHealthy = false;
                     wdmLog("WDM-TO-VST: giving up after %lld ms (%s, [%ls]) -- "
                            "waiting for a new request", elapsedMs(), why, name.c_str());
                     return false;
@@ -673,6 +725,7 @@ private:
                 retryAt = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(delayMs);
                 retryActive = true;
+                retryGaveUp = false;
                 wdmLog("WDM-TO-VST: %s ([%ls]) -- retrying in %d ms",
                        why, name.c_str(), delayMs);
                 return true;
@@ -705,12 +758,18 @@ private:
             {
                 auto cur = currentBridgeShared();
                 if (cur && cur->isOpen() && cur->isReady())
+                {
+                    retryActive      = false;
+                    retryGaveUp      = false;
+                    bridgeWasHealthy = true;
                     continue;                             // already connected
+                }
                 if (cur && cur->isOpen() && elapsedMs() < kReadyGraceMs)
                 {
                     retryAt = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(kReadyGraceMs);
                     retryActive = true;
+                    retryGaveUp = false;
                     continue;                             // handshake in flight
                 }
             }
@@ -873,6 +932,8 @@ private:
             // refused and the WASAPI fallback is running, a later identical
             // request must re-attempt IPC instead of being merged into it.
             builtMode    = actualMode;
+            bridgeWasHealthy = ready;
+            retryGaveUp      = false;
             retryDelayMs = kRetryFirstMs;
             if (ready)
                 retryActive = false;          // working: nothing left to watch

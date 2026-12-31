@@ -90,10 +90,6 @@ public:
             ++mOpenRequestGen;
         }
         retire(nullptr);
-        // build 55: do not block the host thread on join timeouts during
-        // releaseResources(); the retired bridge is drained asynchronously on
-        // the message loop (and forcibly in the destructor).
-        scheduleDelayedDrain();
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer,
@@ -509,10 +505,14 @@ private:
         constexpr int kRetryFirstMs  = 200;
         constexpr int kRetryMaxMs    = 5000;
         constexpr int kRetryBudgetMs = 30000;
-        constexpr int kReadyGraceMs  = 1500;
+        // build 56: must exceed the driver's max unmapped-bridge retry gap
+        // (400 ms poll + 1000 ms backoff = ~1.4 s).
+        constexpr int kReadyGraceMs  = 2500;
 
         uint64_t servedGen    = 0;
         bool     retryActive  = false;
+        bool     retryGaveUp  = false;   // 30 s budget exhausted -> wait for new request
+        bool     bridgeWasHealthy = false; // only watch a bridge that reached ready
         int      retryDelayMs = kRetryFirstMs;
         std::chrono::steady_clock::time_point retryAt;
         std::chrono::steady_clock::time_point requestStart =
@@ -530,6 +530,7 @@ private:
         {
             // ---- wait for work: a new generation, or a retry deadline --------
             OpenRequest req;
+            bool healthTick = false;
             {
                 std::unique_lock<std::mutex> lk(mOpenMutex);
                 for (;;)
@@ -538,25 +539,31 @@ private:
                         return;
                     if (mOpenRequestGen != servedGen)
                     {
-                        servedGen    = mOpenRequestGen;
-                        retryActive  = false;
-                        retryDelayMs = kRetryFirstMs;
-                        requestStart = std::chrono::steady_clock::now();
+                        servedGen        = mOpenRequestGen;
+                        retryActive      = false;
+                        retryGaveUp      = false;
+                        bridgeWasHealthy = false;
+                        retryDelayMs     = kRetryFirstMs;
+                        requestStart     = std::chrono::steady_clock::now();
                         break;
                     }
                     if (!retryActive)
                     {
-                        if (!haveBuilt || mOpenPaused)
+                        if (!haveBuilt || mOpenPaused || !bridgeWasHealthy || retryGaveUp)
                         {
                             mOpenCv.wait(lk);
                             continue;
                         }
-                        // build 55: wake periodically even with no new request so
-                        // a bridge whose worker exited on a fatal WASAPI error is
-                        // noticed and rebuilt within ~500 ms.
+                        // build 55/56: only a bridge that was previously healthy
+                        // is health-ticked; a request that exhausted its 30 s
+                        // retry budget waits for an explicit new request instead
+                        // of rebuilding every 500 ms forever.
                         if (mOpenCv.wait_for(lk, std::chrono::milliseconds(500)) ==
                             std::cv_status::timeout)
+                        {
+                            healthTick = true;
                             break;
+                        }
                         continue;
                     }
                     if (mOpenCv.wait_until(lk, retryAt) == std::cv_status::timeout)
@@ -570,6 +577,19 @@ private:
                     continue;
                 }
                 req = mOpenReq;
+            }
+
+            if (healthTick)
+            {
+                auto cur = currentBridgeShared();
+                if (cur && cur->isOpen() && cur->isReady())
+                    continue;   // still healthy; keep watching
+                // bridge died after being healthy -> fresh 30 s retry budget
+                retryActive      = false;
+                retryGaveUp      = false;
+                bridgeWasHealthy = false;
+                retryDelayMs     = kRetryFirstMs;
+                requestStart     = std::chrono::steady_clock::now();
             }
 
             std::wstring name = req.device;
@@ -593,6 +613,8 @@ private:
                 if (elapsedMs() + delayMs > kRetryBudgetMs)
                 {
                     retryActive = false;
+                    retryGaveUp = true;
+                    bridgeWasHealthy = false;
                     wdmLog("VST-TO-WDM: giving up after %lld ms (%s, [%ls]) -- "
                            "waiting for a new request", elapsedMs(), why, name.c_str());
                     return false;
@@ -600,6 +622,7 @@ private:
                 retryAt = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(delayMs);
                 retryActive = true;
+                retryGaveUp = false;
                 wdmLog("VST-TO-WDM: %s ([%ls]) -- retrying in %d ms",
                        why, name.c_str(), delayMs);
                 return true;
@@ -621,6 +644,8 @@ private:
                     if (cur->isReady())
                     {
                         retryActive = false;
+                        retryGaveUp = false;
+                        bridgeWasHealthy = true;
                         continue;   // connected
                     }
                     // Open but handshake not complete (or worker exited on a
@@ -738,9 +763,11 @@ private:
                                    : "open (waiting on worker handshake)");
             retainBridge(std::move(next));
 
-            haveBuilt    = true;
-            builtDevice  = name;
-            retryDelayMs = kRetryFirstMs;
+            haveBuilt        = true;
+            builtDevice      = name;
+            bridgeWasHealthy = ready;
+            retryGaveUp      = false;
+            retryDelayMs     = kRetryFirstMs;
             if (ready)
                 retryActive = false;
             else

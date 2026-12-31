@@ -620,6 +620,9 @@ private:
     static DWORD WINAPI renderThreadProc(LPVOID p);
     void renderThread();
     bool ipcHandshakeOnWorker();
+    // build 56: serialises close()/teardown() with stopWorkerAndReleaseWriter()
+    // called from the openWorker thread (prevents double CloseHandle/release).
+    std::mutex mLifecycleMutex;
 
     IAudioRenderClient* mRender;
     HANDLE              mThread;
