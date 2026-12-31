@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 class ChannelRowWidget : public juce::Component
 {
@@ -38,7 +39,8 @@ private:
 };
 
 class MainComponent : public juce::Component,
-                        private juce::Timer
+                        private juce::Timer,
+                        private juce::ListBoxModel
 {
 public:
     MainComponent();
@@ -71,6 +73,16 @@ private:
     void handleShowManifestTemplate();
     void appendUpdateLog(const juce::String& line);
 
+    // Log cleanup tab
+    int getNumRows() override;
+    void paintListBoxItem(int rowNumber, juce::Graphics& g, int width, int height,
+                          bool rowIsSelected) override;
+    void refreshTemporaryLogs();
+    void confirmDeleteLogs(bool all);
+    void deleteLogFiles(const std::vector<juce::File>& files);
+
+    static juce::String formatByteSize(juce::int64 bytes);
+
     BzLookAndFeel mLookAndFeel;
     BaiZeBackend  mBackend;
     SystemSnapshot mSnapshot;
@@ -89,6 +101,7 @@ private:
     // Navigation tabs
     juce::TextButton mTabChannelsBtn;
     juce::TextButton mTabUpdatesBtn;
+    juce::TextButton mTabLogsBtn;
 
     // Tab 0 controls
     juce::TextButton mPresetDefaultBtn;
@@ -101,6 +114,15 @@ private:
     juce::TextButton mDownloadUpdateBtn;
     juce::TextButton mTemplateBtn;
     juce::TextEditor mUpdateLogBox;
+
+    // Tab 2: temporary log inspection / cleanup
+    juce::TextButton mLogRefreshBtn;
+    juce::TextButton mLogOpenDirBtn;
+    juce::TextButton mLogDeleteSelBtn;
+    juce::TextButton mLogDeleteAllBtn;
+    juce::ListBox    mLogList;
+    std::vector<TempLogItem> mLogItems;
+    juce::int64      mLogTotalBytes = 0;
 
     UpdateCheckOutcome mLastUpdateCheck;
     std::atomic<bool>  mUpdateBusy { false };

@@ -12,6 +12,10 @@ constexpr int kOledH   = 82;
 constexpr int kTabH    = 34;
 constexpr int kFooterH = 28;
 constexpr int kPad     = 14;
+constexpr int kLogToolbarH = 32;
+constexpr int kLogCardGap  = 10;
+constexpr int kLogCardH    = 42;
+constexpr int kLogHeaderH  = 18;
 
 struct ChannelCols
 {
@@ -234,11 +238,16 @@ MainComponent::MainComponent()
       mDiagBtn(BzUi::C("\xe5\xaf\xbc\xe5\x87\xba\xe8\xaf\x8a\xe6\x96\xad")), // "导出诊断"
       mTabChannelsBtn(BzUi::C("\xe9\x80\x9a\xe9\x81\x93\xe4\xb8\x8e\xe6\x94\xb9\xe5\x90\x8d")), // "通道与改名"
       mTabUpdatesBtn(BzUi::C("\xe7\x89\x88\xe6\x9c\xac\xe4\xb8\x8e\xe8\x87\xaa\xe6\x9b\xb4\xe6\x96\xb0")), // "版本与自更新"
+      mTabLogsBtn(BzUi::C("\xe6\x97\xa5\xe5\xbf\x97\xe6\xb8\x85\xe7\x90\x86")), // "日志清理"
       mPresetDefaultBtn(BzUi::C("\xe9\xbb\x98\xe8\xae\xa4\x20\x42\x61\x69\x5a\x65\x20\xe5\x91\xbd\xe5\x90\x8d")), // "默认 BaiZe 命名"
       mApplyAllNamesBtn(BzUi::C("\xe5\xba\x94\xe7\x94\xa8\xe5\x85\xa8\xe9\x83\xa8\xe6\x94\xb9\xe5\x90\x8d")), // "应用全部改名"
       mCheckUpdateBtn(BzUi::C("\xe6\xa3\x80\xe6\x9f\xa5\xe6\x9b\xb4\xe6\x96\xb0")), // "检查更新"
       mDownloadUpdateBtn(BzUi::C("\xe4\xb8\x8b\xe8\xbd\xbd\xe5\xb9\xb6\xe6\x9b\xb4\xe6\x96\xb0")), // "下载并更新"
-      mTemplateBtn(BzUi::C("\xe6\x9f\xa5\xe7\x9c\x8b\x20\x4d\x61\x6e\x69\x66\x65\x73\x74\x20\xe6\xa0\xbc\xe5\xbc\x8f")) // "查看 Manifest 格式"
+      mTemplateBtn(BzUi::C("\xe6\x9f\xa5\xe7\x9c\x8b\x20\x4d\x61\x6e\x69\x66\x65\x73\x74\x20\xe6\xa0\xbc\xe5\xbc\x8f")), // "查看 Manifest 格式"
+      mLogRefreshBtn(BzUi::C("\xe5\x88\xb7\xe6\x96\xb0\xe5\x88\x97\xe8\xa1\xa8")), // "刷新列表"
+      mLogOpenDirBtn(BzUi::C("\xe6\x89\x93\xe5\xbc\x80\xe7\x9b\xae\xe5\xbd\x95")), // "打开目录"
+      mLogDeleteSelBtn(BzUi::C("\xe5\x88\xa0\xe9\x99\xa4\xe9\x80\x89\xe4\xb8\xad")), // "删除选中"
+      mLogDeleteAllBtn(BzUi::C("\xe6\xb8\x85\xe7\x90\x86\xe5\x85\xa8\xe9\x83\xa8")) // "清理全部"
 {
     setLookAndFeel(&mLookAndFeel);
     mConfig = mBackend.loadConfig();
@@ -260,8 +269,10 @@ MainComponent::MainComponent()
     // Tabs
     mTabChannelsBtn.onClick = [this] { switchTab(0); };
     mTabUpdatesBtn.onClick  = [this] { switchTab(1); };
+    mTabLogsBtn.onClick     = [this] { switchTab(2); };
     addAndMakeVisible(mTabChannelsBtn);
     addAndMakeVisible(mTabUpdatesBtn);
+    addAndMakeVisible(mTabLogsBtn);
 
     // Tab 0 buttons & rows
     mPresetDefaultBtn.onClick   = [this] { handleResetDefaultNames(); };
@@ -308,6 +319,35 @@ MainComponent::MainComponent()
         BzUi::C("\xe5\xa1\xab\xe5\x85\xa5\xe6\x9c\x8d\xe5\x8a\xa1\xe5\x99\xa8\xe6\xb8\x85\xe5\x8d\x95\x20\x55\x52\x4c\xef\xbc\x8c\xe7\x82\xb9\xe5\x87\xbb\xe3\x80\x8c\xe6\xa3\x80\xe6\x9f\xa5\xe6\x9b\xb4\xe6\x96\xb0\xe3\x80\x8d\xe5\x8d\xb3\xe5\x8f\xaf\xe9\x80\x9a\xe8\xbf\x87\x20\x57\x69\x6e\x48\x54\x54\x50\x20\xe8\x8e\xb7\xe5\x8f\x96\xe7\xba\xbf\xe4\xb8\x8a\xe7\x89\x88\xe6\x9c\xac\xe4\xb8\x8e\x20\x53\x48\x41\x32\x35\x36\x20\xe6\xa0\xa1\xe9\xaa\x8c\xe3\x80\x82"),
         juce::dontSendNotification);
     addChildComponent(mUpdateLogBox);
+
+    // Tab 2 controls: %TEMP% log inventory / cleanup
+    mLogRefreshBtn.onClick   = [this] { refreshTemporaryLogs(); };
+    mLogOpenDirBtn.onClick   = [this] {
+        const bool ok = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .startAsProcess();
+        if (!ok)
+        {
+            mStatusIsError = true;
+            mStatusFooter = BzUi::C("\xe6\x89\x93\xe5\xbc\x80\xe6\x97\xa5\xe5\xbf\x97\xe7\x9b\xae\xe5\xbd\x95\xe5\xa4\xb1\xe8\xb4\xa5");
+            repaint();
+        }
+    };
+    mLogDeleteSelBtn.onClick = [this] { confirmDeleteLogs(false); };
+    mLogDeleteAllBtn.onClick = [this] { confirmDeleteLogs(true); };
+    mLogDeleteAllBtn.setColour(juce::TextButton::buttonColourId, BzUi::colTxOrange);
+    mLogDeleteAllBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    addChildComponent(mLogRefreshBtn);
+    addChildComponent(mLogOpenDirBtn);
+    addChildComponent(mLogDeleteSelBtn);
+    addChildComponent(mLogDeleteAllBtn);
+
+    mLogList.setModel(this);
+    mLogList.setMultipleSelectionEnabled(true);
+    mLogList.setRowHeight(30);
+    mLogList.setOutlineThickness(0);
+    mLogList.setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+    addChildComponent(mLogList);
+    refreshTemporaryLogs();
 
     switchTab(0);
     setSize(680, 648);
@@ -448,25 +488,37 @@ void MainComponent::applySnapshot(SystemSnapshot snap, bool syncNameEditors)
 
 void MainComponent::switchTab(int tabIndex)
 {
-    mActiveTab = tabIndex;
-    const bool isChan = (tabIndex == 0);
+    mActiveTab = juce::jlimit(0, 2, tabIndex);
+    const bool isChan = (mActiveTab == 0);
+    const bool isUpd  = (mActiveTab == 1);
+    const bool isLog  = (mActiveTab == 2);
 
-    mTabChannelsBtn.setColour(juce::TextButton::buttonColourId, isChan ? BzUi::colInk : BzUi::colKeyBg);
-    mTabChannelsBtn.setColour(juce::TextButton::textColourOffId, isChan ? juce::Colours::white : BzUi::colTitle);
-
-    mTabUpdatesBtn.setColour(juce::TextButton::buttonColourId, !isChan ? BzUi::colInk : BzUi::colKeyBg);
-    mTabUpdatesBtn.setColour(juce::TextButton::textColourOffId, !isChan ? juce::Colours::white : BzUi::colTitle);
+    auto styleTab = [](juce::TextButton& btn, bool active) {
+        btn.setColour(juce::TextButton::buttonColourId, active ? BzUi::colInk : BzUi::colKeyBg);
+        btn.setColour(juce::TextButton::textColourOffId, active ? juce::Colours::white : BzUi::colTitle);
+    };
+    styleTab(mTabChannelsBtn, isChan);
+    styleTab(mTabUpdatesBtn, isUpd);
+    styleTab(mTabLogsBtn, isLog);
 
     mPresetDefaultBtn.setVisible(isChan);
     mApplyAllNamesBtn.setVisible(isChan);
     for (auto& r : mRows)
         r->setVisible(isChan);
 
-    mManifestUrlEditor.setVisible(!isChan);
-    mCheckUpdateBtn.setVisible(!isChan);
-    mDownloadUpdateBtn.setVisible(!isChan);
-    mTemplateBtn.setVisible(!isChan);
-    mUpdateLogBox.setVisible(!isChan);
+    mManifestUrlEditor.setVisible(isUpd);
+    mCheckUpdateBtn.setVisible(isUpd);
+    mDownloadUpdateBtn.setVisible(isUpd);
+    mTemplateBtn.setVisible(isUpd);
+    mUpdateLogBox.setVisible(isUpd);
+
+    mLogRefreshBtn.setVisible(isLog);
+    mLogOpenDirBtn.setVisible(isLog);
+    mLogDeleteSelBtn.setVisible(isLog);
+    mLogDeleteAllBtn.setVisible(isLog);
+    mLogList.setVisible(isLog);
+    if (isLog)
+        refreshTemporaryLogs();
 
     repaint();
 }
@@ -594,6 +646,171 @@ void MainComponent::handleExportDiag()
     const juce::String p = mBackend.exportDiagnosticsReport(mSnapshot);
     mStatusIsError = false;
     mStatusFooter = BzUi::C("\xe5\xb7\xb2\xe5\xaf\xbc\xe5\x87\xba\xe8\xaf\x8a\xe6\x96\xad\xe6\x8a\xa5\xe5\x91\x8a: ") + p;
+    repaint();
+}
+
+juce::String MainComponent::formatByteSize(juce::int64 bytes)
+{
+    if (bytes < 1024)
+        return juce::String(bytes) + " B";
+    if (bytes < 1024 * 1024)
+        return juce::String::formatted("%.1f KB", bytes / 1024.0);
+    if (bytes < 1024LL * 1024LL * 1024LL)
+        return juce::String::formatted("%.2f MB", bytes / (1024.0 * 1024.0));
+    return juce::String::formatted("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
+int MainComponent::getNumRows()
+{
+    return (int)mLogItems.size();
+}
+
+void MainComponent::paintListBoxItem(int rowNumber, juce::Graphics& g, int width,
+                                     int height, bool rowIsSelected)
+{
+    if (rowNumber < 0 || rowNumber >= (int)mLogItems.size())
+        return;
+    const auto& item = mLogItems[(size_t)rowNumber];
+
+    if (rowIsSelected)
+    {
+        g.setColour(BzUi::colTxOrange.withAlpha(0.14f));
+        g.fillRect(0, 0, width, height);
+    }
+
+    const int sizeW = 110;
+    const int modW = 132;
+    const int rightPad = 12;
+    const int sizeX = width - sizeW - rightPad;
+    const int modX = sizeX - modW - 8;
+    const int nameW = juce::jmax(80, modX - 12);
+
+    g.setFont(BzUi::uiFont(12.0f));
+    g.setColour(BzUi::colTitle);
+    juce::String label = item.name;
+    if (item.isDirectory)
+        label += " " + BzUi::C("\xef\xbc\x88\xe7\xbc\x93\xe5\xad\x98\xe7\x9b\xae\xe5\xbd\x95\xef\xbc\x89");
+    g.drawText(label, 12, 0, nameW, height, juce::Justification::centredLeft, true);
+
+    g.setFont(BzUi::monoFont(10.8f));
+    g.setColour(BzUi::colBody);
+    g.drawText(item.modified.formatted("%Y-%m-%d %H:%M"), modX, 0, modW, height,
+               juce::Justification::centredLeft, false);
+
+    g.setColour(BzUi::colTitle);
+    g.drawText(formatByteSize(item.sizeBytes), sizeX, 0, sizeW, height,
+               juce::Justification::centredRight, false);
+}
+
+void MainComponent::refreshTemporaryLogs()
+{
+    mLogItems = mBackend.listTemporaryLogs();
+    mLogTotalBytes = 0;
+    for (const auto& it : mLogItems)
+        mLogTotalBytes += it.sizeBytes;
+    mLogList.updateContent();
+    mLogList.deselectAllRows();
+    mLogList.repaint();
+    const bool hasLogs = !mLogItems.empty();
+    mLogDeleteSelBtn.setEnabled(hasLogs);
+    mLogDeleteAllBtn.setEnabled(hasLogs);
+    repaint();
+}
+
+void MainComponent::confirmDeleteLogs(bool all)
+{
+    std::vector<juce::File> files;
+    juce::int64 total = 0;
+    if (all)
+    {
+        files.reserve(mLogItems.size());
+        for (const auto& it : mLogItems)
+        {
+            files.push_back(it.file);
+            total += it.sizeBytes;
+        }
+    }
+    else
+    {
+        const juce::SparseSet<int> selected = mLogList.getSelectedRows();
+        for (int i = 0; i < selected.size(); ++i)
+        {
+            const int row = selected[i];
+            if (row >= 0 && row < (int)mLogItems.size())
+            {
+                files.push_back(mLogItems[(size_t)row].file);
+                total += mLogItems[(size_t)row].sizeBytes;
+            }
+        }
+        if (files.empty())
+        {
+            mStatusIsError = false;
+            mStatusFooter = BzUi::C("\xe8\xaf\xb7\xe5\x85\x88\xe9\x80\x89\xe6\x8b\xa9\xe8\xa6\x81\xe5\x88\xa0\xe9\x99\xa4\xe7\x9a\x84\xe6\x97\xa5\xe5\xbf\x97");
+            repaint();
+            return;
+        }
+    }
+
+    if (files.empty())
+    {
+        mStatusIsError = false;
+        mStatusFooter = BzUi::C("\xe6\xb2\xa1\xe6\x9c\x89\xe5\x8f\xaf\xe6\xb8\x85\xe7\x90\x86\xe7\x9a\x84\xe6\x97\xa5\xe5\xbf\x97");
+        repaint();
+        return;
+    }
+
+    const juce::String msg =
+        BzUi::C("\xe5\xb0\x86\xe5\x88\xa0\xe9\x99\xa4 ") +
+        juce::String((int)files.size()) +
+        BzUi::C(" \xe9\xa1\xb9\xe6\x97\xa5\xe5\xbf\x97\x2f\xe7\xbc\x93\xe5\xad\x98\xef\xbc\x8c\xe5\x85\xb1 ") +
+        formatByteSize(total) +
+        BzUi::C("\xe3\x80\x82\xe6\xad\xa4\xe6\x93\x8d\xe4\xbd\x9c\xe4\xb8\x8d\xe5\x8f\xaf\xe6\x81\xa2\xe5\xa4\x8d\xef\xbc\x8c\xe6\x98\xaf\xe5\x90\xa6\xe7\xbb\xa7\xe7\xbb\xad\xef\xbc\x9f");
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon,
+        BzUi::C("\xe5\x88\xa0\xe9\x99\xa4\xe6\x97\xa5\xe5\xbf\x97\xe7\xa1\xae\xe8\xae\xa4"),
+        msg,
+        BzUi::C("\xe5\x88\xa0\xe9\x99\xa4"),
+        BzUi::C("\xe5\x8f\x96\xe6\xb6\x88"),
+        this,
+        juce::ModalCallbackFunction::create([safe, files](int result) {
+            if (safe && result == 1)
+                safe->deleteLogFiles(files);
+        }));
+}
+
+void MainComponent::deleteLogFiles(const std::vector<juce::File>& files)
+{
+    juce::int64 freed = 0;
+    for (const auto& it : mLogItems)
+    {
+        for (const auto& f : files)
+        {
+            if (it.file == f)
+            {
+                freed += it.sizeBytes;
+                break;
+            }
+        }
+    }
+
+    int removed = 0, failed = 0;
+    mBackend.deleteTemporaryLogs(files, removed, failed);
+    refreshTemporaryLogs();
+
+    juce::String msg = BzUi::C("\xe5\xb7\xb2\xe5\x88\xa0\xe9\x99\xa4 ") +
+                       juce::String(removed) +
+                       BzUi::C(" \xe9\xa1\xb9\xe6\x97\xa5\xe5\xbf\x97");
+    if (removed > 0 && freed > 0)
+        msg += " (" + formatByteSize(freed) + ")";
+    if (failed > 0)
+    {
+        msg += BzUi::C("\xef\xbc\x9b") + juce::String(failed) +
+               BzUi::C(" \xe9\xa1\xb9\xe5\x88\xa0\xe9\x99\xa4\xe5\xa4\xb1\xe8\xb4\xa5\xef\xbc\x88\xe5\x8f\xaf\xe8\x83\xbd\xe6\xad\xa3\xe8\xa2\xab\xe5\x8d\xa0\xe7\x94\xa8\xef\xbc\x89");
+    }
+    mStatusIsError = (failed > 0);
+    mStatusFooter = msg;
     repaint();
 }
 
@@ -860,7 +1077,7 @@ void MainComponent::paint(juce::Graphics& g)
         g.drawText(BzUi::C("\xe7\x8a\xb6\xe6\x80\x81 / IPC"),
                    kPad + cols.ipcX, colHdrY, cols.ipcW, 20, juce::Justification::centredLeft, false);
     }
-    else
+    else if (mActiveTab == 1)
     {
         // Tab 1: Local Versions Card + Update Card framing
         const juce::Rectangle<float> invCard((float)kPad, (float)contentTop + 4.0f,
@@ -905,6 +1122,75 @@ void MainComponent::paint(juce::Graphics& g)
         g.drawText(BzUi::C("\xe6\x9c\x8d\xe5\x8a\xa1\xe5\x99\xa8\xe5\x9c\xa8\xe7\xba\xbf\xe6\xa3\x80\xe6\xb5\x8b\xe4\xb8\x8e\xe8\x87\xaa\xe6\x9b\xb4\xe6\x96\xb0\xef\xbc\x88\xe5\xb7\xb2\xe9\xa2\x84\xe7\x95\x99\xe6\x8e\xa5\xe5\x8f\xa3\xef\xbc\x89"),
                    kPad, updY, w - kPad * 2, 22, juce::Justification::centredLeft, false);
     }
+    else
+    {
+        // Tab 2: temporary log inventory / cleanup
+        const int toolbarY = contentTop + 4;
+        const int cardY = toolbarY + kLogToolbarH + kLogCardGap;
+        const int cardW = w - kPad * 2;
+        const juce::Rectangle<float> card((float)kPad, (float)cardY,
+                                          (float)cardW, (float)kLogCardH);
+        g.setColour(BzUi::colModBg);
+        g.fillRoundedRectangle(card, 6.0f);
+        g.setColour(BzUi::colModBd);
+        g.drawRoundedRectangle(card, 6.0f, 1.0f);
+
+        g.setColour(BzUi::colBody);
+        g.setFont(BzUi::uiFont(10.8f, true));
+        g.drawText(BzUi::C("\xe6\x97\xa5\xe5\xbf\x97\xe7\x9b\xae\xe5\xbd\x95"),
+                   kPad + 12, cardY + 6, 58, 15, juce::Justification::centredLeft, false);
+        g.setColour(BzUi::colTitle);
+        g.setFont(BzUi::monoFont(10.8f));
+        const juce::String tempPath =
+            juce::File::getSpecialLocation(juce::File::tempDirectory).getFullPathName();
+        g.drawText(tempPath, kPad + 72, cardY + 6, cardW - 84, 15,
+                   juce::Justification::centredLeft, true);
+
+        g.setFont(BzUi::uiFont(10.8f));
+        g.setColour(BzUi::colBody);
+        const juce::String summary =
+            BzUi::C("\xe5\x85\xb1 ") + juce::String((int)mLogItems.size()) +
+            BzUi::C(" \xe9\xa1\xb9 \xc2\xb7 \xe5\x90\x88\xe8\xae\xa1 ") +
+            formatByteSize(mLogTotalBytes);
+        g.drawText(summary, kPad + 12, cardY + 22, 236, 15,
+                   juce::Justification::centredLeft, false);
+        g.setColour(BzUi::colDim);
+        g.drawText(BzUi::C("\xef\xbc\x88\xe7\x82\xb9\xe5\x87\xbb\xe6\x88\x96 Ctrl/Shift \xe5\xa4\x9a\xe9\x80\x89\xe5\x90\x8e\xe5\x88\xa0\xe9\x99\xa4\xef\xbc\x89"),
+                   kPad + 250, cardY + 22, cardW - 262, 15,
+                   juce::Justification::centredRight, false);
+
+        const int headerY = cardY + kLogCardH + 10;
+        const int listY = headerY + kLogHeaderH + 4;
+        const int listH = juce::jmax(100, h - kFooterH - 8 - listY);
+        const juce::Rectangle<float> listBg((float)kPad, (float)listY,
+                                            (float)cardW, (float)listH);
+        g.setColour(BzUi::colModBg);
+        g.fillRoundedRectangle(listBg, 6.0f);
+        g.setColour(BzUi::colModBd);
+        g.drawRoundedRectangle(listBg, 6.0f, 1.0f);
+
+        const int effectiveW = cardW - 18;
+        const int sizeX = kPad + effectiveW - 110 - 12;
+        const int modX = sizeX - 132 - 8;
+        g.setColour(BzUi::colBody);
+        g.setFont(BzUi::uiFont(11.2f, true));
+        g.drawText(BzUi::C("\xe6\x97\xa5\xe5\xbf\x97\xe6\x96\x87\xe4\xbb\xb6"),
+                   kPad + 12, headerY, juce::jmax(80, modX - kPad - 16), 18,
+                   juce::Justification::centredLeft, false);
+        g.drawText(BzUi::C("\xe4\xbf\xae\xe6\x94\xb9\xe6\x97\xb6\xe9\x97\xb4"),
+                   modX, headerY, 132, 18, juce::Justification::centredLeft, false);
+        g.drawText(BzUi::C("\xe5\xa4\xa7\xe5\xb0\x8f"),
+                   sizeX, headerY, 110, 18, juce::Justification::centredRight, false);
+
+        if (mLogItems.empty())
+        {
+            g.setColour(BzUi::colDim);
+            g.setFont(BzUi::uiFont(12.0f));
+            g.drawText(BzUi::C("\xe6\x9c\xaa\xe5\x8f\x91\xe7\x8e\xb0 BaiZe \xe6\x97\xa5\xe5\xbf\x97\xe6\x96\x87\xe4\xbb\xb6"),
+                       kPad, listY + listH / 2 - 12, cardW, 24,
+                       juce::Justification::centred, false);
+        }
+    }
 
     // Bottom status bar
     g.setColour(BzUi::colHair);
@@ -936,6 +1222,7 @@ void MainComponent::resized()
     const int tabY = kHeaderH + kOledH + 10;
     mTabChannelsBtn.setBounds(kPad, tabY, 120, kTabH);
     mTabUpdatesBtn.setBounds(kPad + 128, tabY, 130, kTabH);
+    mTabLogsBtn.setBounds(kPad + 266, tabY, 106, kTabH);
 
     mFormat32Btn.setBounds(w - kPad - 88, tabY + 2, 88, kTabH - 4);
     mFormatBtn.setBounds(w - kPad - 88 - 8 - 88, tabY + 2, 88, kTabH - 4);
@@ -973,4 +1260,17 @@ void MainComponent::resized()
 
     const int logY = btnY + 42;
     mUpdateLogBox.setBounds(kPad, logY, w - kPad * 2, juce::jmax(80, h - kFooterH - 8 - logY));
+
+    // Tab 2 layout
+    const int toolbarY = contentTop + 4;
+    mLogRefreshBtn.setBounds(kPad, toolbarY, 92, kLogToolbarH);
+    mLogOpenDirBtn.setBounds(kPad + 100, toolbarY, 92, kLogToolbarH);
+    mLogDeleteSelBtn.setBounds(kPad + 200, toolbarY, 104, kLogToolbarH);
+    mLogDeleteAllBtn.setBounds(kPad + 312, toolbarY, 104, kLogToolbarH);
+
+    const int logCardY = toolbarY + kLogToolbarH + kLogCardGap;
+    const int logHeaderY = logCardY + kLogCardH + 10;
+    const int listY = logHeaderY + kLogHeaderH + 4;
+    mLogList.setBounds(kPad, listY, w - kPad * 2,
+                       juce::jmax(100, h - kFooterH - 8 - listY));
 }

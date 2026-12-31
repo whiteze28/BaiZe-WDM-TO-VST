@@ -69,6 +69,16 @@ struct ActionResult
     juce::String message;
 };
 
+// Log / temporary-file inventory for the control console's cleanup tab.
+struct TempLogItem
+{
+    juce::File   file;
+    juce::String name;
+    juce::int64  sizeBytes = 0;
+    juce::Time   modified;
+    bool         isDirectory = false;
+};
+
 struct ControlConfig
 {
     juce::String updateManifestUrl;
@@ -92,6 +102,12 @@ public:
 
     ActionResult renameEndpoints(const std::array<juce::String, 8>& targetNames);
     ActionResult setAllDefaultFormat(int sampleRate, int bitsPerSample);
+
+    // Diagnostic logs / update downloads kept in %TEMP%.  Listing is read-only;
+    // deletion only accepts entries under the current user temp directory.
+    std::vector<TempLogItem> listTemporaryLogs() const;
+    bool deleteTemporaryLogs(const std::vector<juce::File>& files,
+                             int& outRemoved, int& outFailed) const;
 
     bool openSoundControlPanel() const;
     bool relaunchElevated() const;

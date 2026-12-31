@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
-project(BaiZeControl VERSION 1.0.6 LANGUAGES C CXX)
+# 1.0.7: temporary log inventory / cleanup tab (%TEMP% wdm_vst3_diag logs,
+# installer/renamer logs, diagnostic report and BaiZeUpdates cache).
+project(BaiZeControl VERSION 1.0.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

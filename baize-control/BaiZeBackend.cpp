@@ -19,6 +19,7 @@
 #include <cfgmgr32.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -1000,6 +1001,104 @@ bool BaiZeBackend::relaunchElevated() const
     const auto r = ShellExecuteW(nullptr, L"runas", exePath, nullptr,
                                  nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(r) > 32;
+}
+
+std::vector<TempLogItem> BaiZeBackend::listTemporaryLogs() const
+{
+    std::vector<TempLogItem> out;
+    const juce::File tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory);
+    juce::Array<juce::File> children;
+    tempDir.findChildFiles(children, juce::File::findFilesAndDirectories, false);
+
+    for (const auto& f : children)
+    {
+        const juce::String lower = f.getFileName().toLowerCase();
+        TempLogItem item;
+        item.file = f;
+        item.name = f.getFileName();
+
+        if (f.isDirectory())
+        {
+            if (lower != "baizeupdates")
+                continue;
+            item.isDirectory = true;
+            item.modified = f.getLastModificationTime();
+
+            juce::Array<juce::File> kids;
+            f.findChildFiles(kids, juce::File::findFiles, true);
+            for (const auto& k : kids)
+            {
+                item.sizeBytes += k.getSize();
+                const juce::Time mt = k.getLastModificationTime();
+                if (mt > item.modified)
+                    item.modified = mt;
+            }
+        }
+        else
+        {
+            const bool isWdmLog = lower.startsWith("wdm_vst3_diag") &&
+                                  lower.endsWith(".log");
+            const bool isBaizeLog = lower.startsWith("baize_") &&
+                                    lower.endsWith(".log");
+            const bool isReport = (lower == "baize_control_diag.txt") ||
+                                  (lower == "baize_selftest.txt");
+            if (!isWdmLog && !isBaizeLog && !isReport)
+                continue;
+            item.sizeBytes = f.getSize();
+            item.modified = f.getLastModificationTime();
+        }
+
+        out.push_back(std::move(item));
+    }
+
+    std::sort(out.begin(), out.end(), [](const TempLogItem& a, const TempLogItem& b) {
+        if (a.sizeBytes != b.sizeBytes)
+            return a.sizeBytes > b.sizeBytes;
+        return a.name.compareIgnoreCase(b.name) < 0;
+    });
+    return out;
+}
+
+bool BaiZeBackend::deleteTemporaryLogs(const std::vector<juce::File>& files,
+                                       int& outRemoved, int& outFailed) const
+{
+    outRemoved = 0;
+    outFailed = 0;
+
+    juce::String root = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getFullPathName()
+                            .replaceCharacter('/', '\\');
+    while (root.endsWithChar('\\'))
+        root = root.dropLastCharacters(1);
+    const juce::String prefix = (root + "\\").toLowerCase();
+
+    for (const auto& file : files)
+    {
+        const juce::String full = file.getFullPathName().replaceCharacter('/', '\\');
+        if (!full.toLowerCase().startsWith(prefix))
+        {
+            ++outFailed;
+            continue;
+        }
+
+        bool ok = false;
+        for (int attempt = 0; attempt < 4 && !ok; ++attempt)
+        {
+            if (!file.exists())
+                ok = true;
+            else if (file.isDirectory())
+                ok = file.deleteRecursively();
+            else
+                ok = file.deleteFile();
+            if (!ok)
+                juce::Thread::sleep(40);
+        }
+        if (ok)
+            ++outRemoved;
+        else
+            ++outFailed;
+    }
+    return outFailed == 0;
 }
 
 juce::String BaiZeBackend::exportDiagnosticsReport(const SystemSnapshot& snap) const
