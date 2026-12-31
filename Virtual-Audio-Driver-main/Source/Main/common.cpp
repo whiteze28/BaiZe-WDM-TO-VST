@@ -263,8 +263,10 @@ class CAdapterCommon :
         // build 52: high-resolution one-shot timer used to wake the IPC thread at
         // true 2 ms / 8 ms cadence (Win10 2004+ quantizes KeWaitForSingleObject
         // relative timeouts to the 15.6 ms system tick).
+        // build 53: the callback context is a dedicated non-paged KEVENT outside
+        // CAdapterCommon so a timer callback can never touch freed adapter memory.
         PEX_TIMER               m_IpcTimer;
-        KEVENT                  m_IpcTick;
+        PKEVENT                 m_IpcTick;
 
         // D2-3 (2026-10-02): ONE non-paged 16 KB copy scratch for all eight
         // bridges (was 8 x 16 KB = 128 KB of permanently resident non-paged pool).
@@ -1432,15 +1434,30 @@ VdIpcMapBridge(
         // first mapping, i.e. while Magic is still 0.  RtlZeroMemory() used to
         // wipe that declaration, so every later copy cycle below saw dir == 0
         // and moved nothing; the ring stayed silent until the plugin closed and
-        // reopened the section ("switch the device a second time").  Keep the
-        // direction bits across the fresh-header init.  The request bits (bit
-        // 31) are deliberately dropped: they only ask for a counter reset, and
-        // the cursors are reset unconditionally a few lines below.
-        ULONG declaredFlags = 0;
-        RtlCopyMemory(&declaredFlags, &b->Shared->Flags, sizeof(declaredFlags));
-        const ULONG declaredDir = declaredFlags & VD_IPC_DIR_MASK;
+        // reopened the section ("switch the device a second time").
+        //
+        // build 53 (handshake-race hardening): do NOT zero the Flags word at all.
+        // holdIpcMirror() may CAS the direction bits concurrently with this first
+        // init; zeroing and restoring a previously-read copy could lose a write
+        // that lands between the read and the zero.  Zero every other byte, then
+        // sanitize Flags in place with an atomic CAS loop (keeping only a valid
+        // READ/WRITE direction and dropping request/invalid bits) so a concurrent
+        // plugin direction write is never overwritten.
+        const SIZE_T flagsOffset = FIELD_OFFSET(VD_SHARED_RING, Flags);
+        const SIZE_T flagsEnd = flagsOffset + sizeof(ULONG);
+        if (required > flagsEnd)
+        {
+            if (flagsOffset > 0)
+            {
+                RtlZeroMemory(base, flagsOffset);
+            }
+            RtlZeroMemory((PBYTE)base + flagsEnd, required - flagsEnd);
+        }
+        else
+        {
+            RtlZeroMemory(base, required);
+        }
 
-        RtlZeroMemory(base, required);
         // build 51 (audit #4): encode the owning session in the high 16 bits of
         // Version (low 16 bits stay 2).  The old plugin accepts any Version>=2.
         b->Shared->Version       = VD_SHARED_VERSION_MAKE(b->OwnerSession);
@@ -1451,12 +1468,21 @@ VdIpcMapBridge(
         b->Shared->SubFormat     = VD_SUBFORMAT_PCM;
         b->Shared->RingSize      = ringSize;
 
-        // build 37: restore the producer/consumer direction the plugin already
-        // declared before we got here (see the note above).  Anything that is
-        // not one of the two real directions is treated as "nobody yet".
-        b->Shared->Flags = (declaredDir == VD_IPC_DIR_READ || declaredDir == VD_IPC_DIR_WRITE)
-                               ? declaredDir
-                               : VD_IPC_DIR_NONE;
+        // build 53: sanitize the preserved Flags word with a rebounding CAS.
+        {
+            volatile LONG* pFlags = (volatile LONG*)&b->Shared->Flags;
+            for (;;)
+            {
+                const LONG cur = *pFlags;
+                const ULONG dir = (ULONG)cur & VD_IPC_DIR_MASK;
+                const LONG clean = (LONG)((dir == VD_IPC_DIR_READ || dir == VD_IPC_DIR_WRITE)
+                                             ? dir : VD_IPC_DIR_NONE);
+                if (InterlockedCompareExchange(pFlags, clean, cur) == cur)
+                {
+                    break;
+                }
+            }
+        }
 
         b->LastRingPos           = 0;
 
@@ -1990,7 +2016,7 @@ VdIpcThreadProc(
         // path (no plugin attached) stays on the plain wait so no high-res
         // timer is armed while idle.
         BOOLEAN stopRequested = FALSE;
-        if (common->m_IpcTimer != NULL && stepMs <= 8UL)
+        if (common->m_IpcTimer != NULL && common->m_IpcTick != NULL && stepMs <= 8UL)
         {
             EXT_SET_PARAMETERS setParams;
             ExInitializeSetTimerParameters(&setParams);
@@ -1998,14 +2024,14 @@ VdIpcThreadProc(
             LARGE_INTEGER safetyDelay;
             safetyDelay.QuadPart = -10000LL * (LONGLONG)(stepMs + 20UL);
 
-            KeClearEvent(&common->m_IpcTick);
+            KeClearEvent(common->m_IpcTick);
             // ExSetTimer's BOOLEAN return reports whether the timer was ALREADY
             // pending before this call -- FALSE is the normal "armed now" result
             // (it is not a success/failure flag).  DueTime MUST be negative
             // (relative) for EX_TIMER_HIGH_RESOLUTION and Period MUST be >= 0.
             (void)ExSetTimer(common->m_IpcTimer, -10000LL * (LONGLONG)stepMs, 0, &setParams);
 
-            PVOID waitObjs[2] = { &common->m_IpcStop, &common->m_IpcTick };
+            PVOID waitObjs[2] = { &common->m_IpcStop, common->m_IpcTick };
             const NTSTATUS ws = KeWaitForMultipleObjects(
                 2, waitObjs, WaitAny, Executive, KernelMode, FALSE, &safetyDelay, NULL);
             ExCancelTimer(common->m_IpcTimer, NULL);
@@ -2363,16 +2389,34 @@ Return Value:
         m_IpcThread = NULL;
     }
 
-    // build 52: Cancel = TRUE, Wait = TRUE waits for any in-flight DISPATCH_LEVEL
-    // callback to finish before releasing the timer object (~CAdapterCommon runs
-    // at PASSIVE_LEVEL).  If the worker refused to stop, leak the timer (P2-8).
+    // build 53: timer lifetime hardening.  The ExTimer callback context is the
+    // dedicated non-paged KEVENT m_IpcTick allocated in Init (never memory inside
+    // CAdapterCommon).  If the IPC thread exited, Cancel=TRUE/Wait=TRUE waits for
+    // any in-flight DISPATCH_LEVEL callback before we delete the timer and free
+    // the event (CAdapterCommon is destroyed at PASSIVE_LEVEL).  If the worker
+    // refused to stop, leak BOTH timer and event so a later callback can never
+    // dereference freed memory.
     if (m_IpcTimer != NULL)
     {
         if (threadStopped)
         {
             ExDeleteTimer(m_IpcTimer, TRUE, TRUE, NULL);
+            m_IpcTimer = NULL;
         }
-        m_IpcTimer = NULL;
+        else
+        {
+            // Intentional leak: the worker may still arm/cancel/reference it.
+            m_IpcTimer = NULL;
+        }
+    }
+    if (m_IpcTick != NULL)
+    {
+        if (threadStopped)
+        {
+            ExFreePoolWithTag(m_IpcTick, 'kcTI');
+        }
+        // else: intentional leak alongside the leaked timer
+        m_IpcTick = NULL;
     }
 
     if (!threadStopped)
@@ -2570,8 +2614,10 @@ Return Value:
     m_IpcStatCopyMaxHns         = 0;
     m_IpcStatLastPublishMs      = 0;
 
-    // build 52: high-resolution timer wake telemetry (safe if Init fails early).
+    // build 52/53: high-resolution timer wake telemetry + callback event pointer
+    // (safe if Init fails early).
     m_IpcTimer                  = NULL;
+    m_IpcTick                   = NULL;
     m_IpcTimerWakes             = 0;
     m_IpcTimerTimeouts          = 0;
 
@@ -2657,14 +2703,25 @@ Return Value:
     InitIpcBridges();
 
     KeInitializeEvent(&m_IpcStop, NotificationEvent, FALSE);
-    KeInitializeEvent(&m_IpcTick, NotificationEvent, FALSE);
 
-    // build 52: non-fatal; if allocation fails the IPC thread falls back to the
-    // old tick-based KeWaitForSingleObject waits.
-    m_IpcTimer = ExAllocateTimer(VdIpcTimerCallback, &m_IpcTick, EX_TIMER_HIGH_RESOLUTION);
+    // build 52/53: non-fatal; the tick event is allocated separately from the
+    // adapter object so the DISPATCH_LEVEL timer callback never dereferences
+    // CAdapterCommon memory.  If either allocation fails the IPC thread falls
+    // back to the old tick-based KeWaitForSingleObject waits.
+    m_IpcTick = (PKEVENT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KEVENT), 'kcTI');
+    if (m_IpcTick != NULL)
+    {
+        KeInitializeEvent(m_IpcTick, NotificationEvent, FALSE);
+        m_IpcTimer = ExAllocateTimer(VdIpcTimerCallback, m_IpcTick, EX_TIMER_HIGH_RESOLUTION);
+    }
     if (m_IpcTimer == NULL)
     {
-        DPF(D_ERROR, ("CAdapterCommon::Init: ExAllocateTimer failed -- IPC falls back to tick waits"));
+        DPF(D_ERROR, ("CAdapterCommon::Init: ExAllocateTimer/event failed -- IPC falls back to tick waits"));
+        if (m_IpcTick != NULL)
+        {
+            ExFreePoolWithTag(m_IpcTick, 'kcTI');
+            m_IpcTick = NULL;
+        }
     }
 
     ntStatus = PsCreateSystemThread(&m_IpcThread, THREAD_ALL_ACCESS, NULL, NULL,
@@ -3582,7 +3639,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build52", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build53", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
