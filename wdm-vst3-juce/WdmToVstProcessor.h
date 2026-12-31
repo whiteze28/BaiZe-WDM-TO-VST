@@ -117,7 +117,9 @@ public:
             ++mOpenRequestGen;
         }
         retire(nullptr);
-        drainRetired(true);
+        // build 55: asynchronous drain; never block the host's configuration
+        // thread for up to kThreadJoinTimeoutMs.
+        scheduleDelayedDrain();
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer,
@@ -615,7 +617,16 @@ private:
                     }
                     if (!retryActive)
                     {
-                        mOpenCv.wait(lk);
+                        if (!haveBuilt || mOpenPaused)
+                        {
+                            mOpenCv.wait(lk);
+                            continue;
+                        }
+                        // build 55: periodic health tick (reconnects a dead
+                        // WASAPI worker without a new request).
+                        if (mOpenCv.wait_for(lk, std::chrono::milliseconds(500)) ==
+                            std::cv_status::timeout)
+                            break;
                         continue;
                     }
                     if (mOpenCv.wait_until(lk, retryAt) == std::cv_status::timeout)

@@ -1,4 +1,15 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.37: performance/stability report fixes:
+#   - WASAPI worker fatal errors (DEVICE_INVALIDATED / service restart) now
+#     clear mOpen/mReady and exit; openWorker health-ticks and reconnects.
+#   - COM init is scoped to open()/worker threads (no leaked openWorker count).
+#   - prepare() coordinates with audio callbacks; 24x resampler preallocation
+#     covers 8 kHz host <-> 192 kHz endpoint.
+#   - LookAndFeel no longer mutates JUCE's process-global default.
+#   - rapid VST-TO-WDM channel switch quiesces own old writer semaphore;
+#     releaseResources() no longer blocks joining workers.
+#   - reset-request ack wait no longer times out at 40 ms; render backlog limit
+#     tightened to ~40 ms.
 # 1.2.36: code-audit report fixes:
 #   - WdmRender/WdmCapture handshake refusal now closes the bridge on the worker
 #     thread (releasing the Mic writer semaphore + IPC direction/mapping) and
@@ -82,7 +93,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.36 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.37 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)

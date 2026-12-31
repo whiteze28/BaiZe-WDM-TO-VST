@@ -437,6 +437,22 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
     STDMETHOD_(volatile LONG *, GetCaptureGainPtr) (THIS_ _In_ eDeviceType DeviceType) PURE;
     STDMETHOD_(volatile LONG *, GetCaptureMutePtr) (THIS_ _In_ eDeviceType DeviceType) PURE;
 
+    // build 55: number of RUNNING capture streams per Mic cable (0-based cable
+    // index 0..3).  The IPC bridge drops VST-TO-WDM audio into the Mic ring only
+    // while an application is actually recording; otherwise it discards the
+    // mirror backlog instead of overflowing the 512 KB ring forever.
+    STDMETHOD_(VOID, AddMicCaptureRef)
+    (
+        THIS_
+        _In_ eDeviceType DeviceType,
+        _In_ LONG         Delta
+    ) PURE;
+    STDMETHOD_(BOOLEAN, IsMicCaptureActive)
+    (
+        THIS_
+        _In_ ULONG CableIndex
+    ) PURE;
+
     //
     // Endpoint format notification -- build 12.
     //

@@ -104,6 +104,34 @@ inline T vdMin(T a, T b) { return a < b ? a : b; }
 template <typename T>
 inline T vdMax(T a, T b) { return a > b ? a : b; }
 
+// build 55: audio callback admission guard.  prepare() sets the flag and waits
+// until the in-flight callback count reaches zero before reallocating scratch;
+// while the flag is set, callbacks return immediately (capture outputs silence,
+// render drops the block) instead of racing the vector reallocation.
+struct WdmAudioCallScope
+{
+    explicit WdmAudioCallScope(std::atomic<int>& c) : count(c)
+    {
+        count.fetch_add(1, std::memory_order_seq_cst);
+    }
+    ~WdmAudioCallScope() { count.fetch_sub(1, std::memory_order_seq_cst); }
+    WdmAudioCallScope(const WdmAudioCallScope&) = delete;
+    WdmAudioCallScope& operator=(const WdmAudioCallScope&) = delete;
+    std::atomic<int>& count;
+};
+
+struct WdmPrepareExclusiveScope
+{
+    explicit WdmPrepareExclusiveScope(std::atomic<bool>& f) : flag(f)
+    {
+        flag.store(true, std::memory_order_seq_cst);
+    }
+    ~WdmPrepareExclusiveScope() { flag.store(false, std::memory_order_seq_cst); }
+    WdmPrepareExclusiveScope(const WdmPrepareExclusiveScope&) = delete;
+    WdmPrepareExclusiveScope& operator=(const WdmPrepareExclusiveScope&) = delete;
+    std::atomic<bool>& flag;
+};
+
 enum class WdmMode
 {
     WasapiExclusive,   // WASAPI 独占 + 事件驱动
@@ -290,6 +318,8 @@ public:
     bool    isOpen() const { return mOpen.load(std::memory_order_acquire); }
     bool    isReady() const { return mReady.load(std::memory_order_acquire); }
     WdmMode mode() const { return mMode; }
+    int     ipcCable() const { return mIpcCable; }
+    bool    ipcWriterBusy() const { return mIpcWriterBusy; }
     int     sampleRate() const { return fmtSnapshot().sampleRate; }
     int     channels() const { return fmtSnapshot().channels; }
     int     bitsPerSample() const { return fmtSnapshot().bits; }
@@ -347,6 +377,7 @@ protected:
     BYTE*          mIpcMirror;    // mapped mirror ring (after the header)
     LONG64         mIpcReadPos;   // plugin's read cursor into the mirror
     int            mIpcCable;     // cable number 1..4
+    bool           mIpcWriterBusy = false; // last open() failed on Local\BaiZeMicWriter_N
     int            mIpcJitterMs;  // read-ahead jitter buffer in ms (starts at 15)
     // H4: the size WE mapped/probed, compared against the header's RingSize and
     // used as the hard upper bound for every mirror access.
@@ -365,16 +396,6 @@ protected:
 
     std::atomic<bool> mOpen{ false };
     std::atomic<bool> mReady{ false };   // handshake complete
-    // True only when OUR CoInitializeEx() call incremented this thread's COM
-    // init count, i.e. we must balance it with CoUninitialize().
-    //
-    // H3 (1.2.9): it is not enough to remember *that* we counted -- we must also
-    // remember *which thread* counted, because CoUninitialize() only balances a
-    // CoInitializeEx() on the SAME thread.  close() used to run on whatever
-    // thread the last owner happened to be and could therefore decrement the
-    // wrong thread's COM count.
-    bool    mComCounted;
-    DWORD   mComThreadId;   // thread that must call CoUninitialize()
     WdmMode mMode;
     std::atomic<int> mLatencyMs{ 0 };   // reported UI latency in ms (per mode)
 
@@ -515,6 +536,10 @@ private:
     std::vector<float>  mScratchInterleaved;   // ring -> de-interleaved
     std::vector<float*> mScratchPtrs;
     int                 mPrepareFrames = 0;
+    std::atomic<int>    mAudioCallCount{ 0 };
+    std::atomic<bool>   mPrepareGrowing{ false };
+    bool                mWasapiLoopback = false;
+    std::atomic<bool>   mWasapiLoopbackIdle{ false };
 
     // ---- M2: resampler reset + 1..2 ms crossfade ----------------------------
     // The interpolator keeps state across calls by design, so a format/serial
@@ -586,6 +611,11 @@ public:
     void writeFrames(float** in, int frameCount);
     void prepare(int maxFrames);
 
+    // build 55: stop this render worker and release our Mic writer semaphore
+    // without destroying the bridge (used when the same processor switches back
+    // within the retired-bridge grace window).
+    bool stopWorkerAndReleaseWriter();
+
 private:
     static DWORD WINAPI renderThreadProc(LPVOID p);
     void renderThread();
@@ -606,6 +636,8 @@ private:
     std::vector<float>  mScratchTmp;          // one channel, interpolator out
     std::vector<float*> mScratchPtrs;
     int                 mPrepareFrames = 0;
+    std::atomic<int>    mAudioCallCount{ 0 };
+    std::atomic<bool>   mPrepareGrowing{ false };
 
     // ---- M2: resampler reset + 1..2 ms crossfade (see the WdmCapture note) --
     std::atomic<int>   mFadeSamples{ 0 };

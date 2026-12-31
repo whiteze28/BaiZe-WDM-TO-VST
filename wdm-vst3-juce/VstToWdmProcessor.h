@@ -90,7 +90,10 @@ public:
             ++mOpenRequestGen;
         }
         retire(nullptr);
-        drainRetired(true);
+        // build 55: do not block the host thread on join timeouts during
+        // releaseResources(); the retired bridge is drained asynchronously on
+        // the message loop (and forcibly in the destructor).
+        scheduleDelayedDrain();
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer,
@@ -543,7 +546,17 @@ private:
                     }
                     if (!retryActive)
                     {
-                        mOpenCv.wait(lk);
+                        if (!haveBuilt || mOpenPaused)
+                        {
+                            mOpenCv.wait(lk);
+                            continue;
+                        }
+                        // build 55: wake periodically even with no new request so
+                        // a bridge whose worker exited on a fatal WASAPI error is
+                        // noticed and rebuilt within ~500 ms.
+                        if (mOpenCv.wait_for(lk, std::chrono::milliseconds(500)) ==
+                            std::cv_status::timeout)
+                            break;
                         continue;
                     }
                     if (mOpenCv.wait_until(lk, retryAt) == std::cv_status::timeout)
@@ -639,7 +652,27 @@ private:
             auto next = std::make_shared<WdmRender>();
             next->setHostSampleRate(static_cast<int>(mSampleRate.load(std::memory_order_acquire)));
             next->prepare(mMaxBlock.load());
-            if (!next->open(name.c_str(), WdmMode::IpcSharedMemory))
+            bool opened = next->open(name.c_str(), WdmMode::IpcSharedMemory);
+            if (!opened && next->ipcWriterBusy())
+            {
+                // build 55 (P1-4): the Mic writer semaphore is still held by OUR
+                // retired (or current) bridge from a channel switch < 200 ms ago.
+                // Stop that worker and release its semaphore, then retry once.
+                const int busyCable = next->ipcCable();
+                if (busyCable >= 1 && busyCable <= 4 &&
+                    quiesceOwnWriterForCable(busyCable))
+                {
+                    auto retryOwn = std::make_shared<WdmRender>();
+                    retryOwn->setHostSampleRate(static_cast<int>(mSampleRate.load(std::memory_order_acquire)));
+                    retryOwn->prepare(mMaxBlock.load());
+                    if (retryOwn->open(name.c_str(), WdmMode::IpcSharedMemory))
+                    {
+                        next = std::move(retryOwn);
+                        opened = true;
+                    }
+                }
+            }
+            if (!opened)
             {
                 // P2-4: if a saved/foreign name does not exist while active
                 // capture endpoints are present, fall back to the default mic.
@@ -725,6 +758,36 @@ private:
     {
         std::lock_guard<std::mutex> lk(mReasonMutex);
         return mLastReason;
+    }
+
+    // build 55 (P1-4): stop our own workers holding the given Mic writer cable
+    // semaphore so a rapid 1 -> 2 -> 1 switch does not collide with ourselves.
+    bool quiesceOwnWriterForCable(int cable)
+    {
+        if (cable < 1 || cable > 4)
+            return false;
+        bool quiesced = false;
+        auto cur = currentBridgeShared();
+        if (cur && cur->ipcCable() == cable && cur->stopWorkerAndReleaseWriter())
+            quiesced = true;
+
+        std::vector<std::shared_ptr<WdmRender>> candidates;
+        {
+            std::lock_guard<std::mutex> lk(mRetiredMutex);
+            for (auto& entry : mRetired)
+            {
+                if (entry.bridge && entry.bridge->ipcCable() == cable)
+                    candidates.push_back(entry.bridge);
+            }
+        }
+        for (auto& bridge : candidates)
+        {
+            if (bridge && bridge->stopWorkerAndReleaseWriter())
+                quiesced = true;
+        }
+        if (quiesced)
+            wdmLog("VST-TO-WDM: released own Mic %d writer semaphore for rapid switch", cable);
+        return quiesced;
     }
 
     // Peak level of the DAW audio passing through (L/R), written by the audio

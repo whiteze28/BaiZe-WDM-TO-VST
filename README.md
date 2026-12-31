@@ -10,16 +10,16 @@
 ## 核心特性
 
 - **4 × 2 完全独立通道架构**：提供 `BaiZe Play 1~4`（渲染/播放端点）与 `BaiZe Mic 1~4`（采集/录制端点），采用独立内核非分页环形缓冲区与用户态镜像段，互不串音。
-- **双通道 IPC 零拷贝式共享内存传输**：
+- **双通道 IPC 低延迟共享内存环形缓冲传输**：
   - 播放内录通道：`BaiZe Play N` → 内核 `Local\BaiZeRingN` → `WDM-TO-VST.vst3`（支持不可用时自动回退至 WASAPI Loopback）
   - 麦回传通道：`VST-TO-WDM.vst3` → 用户态/内核 `Local\BaiZeMicN` → `BaiZe Mic N`（带单写者互斥保护，防止多实例并发写入撕裂）
-- **广泛采样率与位深支持**：支持 `44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`，`16 / 24 / 32-bit PCM` 及 `32-bit IEEE Float`，插件自动探测采样率变化并执行无毛刺交叉淡入重采样（tiny-block carry）。
+- **广泛采样率与位深支持**：虚拟声卡端点提供 `44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz` 的 `24-bit` 与 `32-bit` 整数 PCM；插件内部处理与 WASAPI 转换兼容 `16 / 24 / 32-bit PCM` 及 `32-bit IEEE Float`。插件自动探测采样率变化并执行无毛刺交叉淡入重采样（tiny-block carry）。
 - **低延迟与高稳定性设计**：
   - 内核 DPC 层仅操作非分页内存，IPC 线程在 `PASSIVE_LEVEL` 进行缓冲搬运与自适应退避休眠；
   - 音频回调路径（`processBlock`）全程无锁、无内存分配、无文件 I/O，兼容高频缓冲块与格式热切换。
 - **配套控制台与自动化工具**：
   - `BaiZeControl`（桌面控制端）：统一查看驱动签名状态、8 个端点状态与默认格式、IPC 实时读写水位、日志与版本校验；
-  - `BaiZeEndpointRenamer`：通过 Windows Core Audio 属性存储安全刷新端点名称（开机自动保持 `BaiZe Play 1~4` / `BaiZe Mic 1~4`）；
+  - `BaiZeEndpointRenamer`：通过 Windows Core Audio 属性存储安全刷新端点名称（开机自动保持 `BaiZe Play 1~4` / `BaiZe Mic 1~4`）；端点改名刷新与默认格式设置需管理员权限，计划任务已配置高权限运行；
   - PowerShell + Inno Setup 自动化编译、签名与打包脚本。
 
 ---

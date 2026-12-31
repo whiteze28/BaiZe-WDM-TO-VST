@@ -203,6 +203,10 @@ typedef struct _VD_IPC_BRIDGE
     ULONG                OwnerPid;     // plugin process id from claim (0 unknown)
     ULONGLONG            ClaimTick;    // plugin claim timestamp in ms (0 unknown)
     ULONGLONG            LastActiveMs; // last time dir was READ/WRITE (ms since boot)
+    // build 55: per-bridge open retry backoff + idle-handoff probe throttle.
+    ULONG                OpenBackoffMs;
+    ULONGLONG            NextOpenAttemptMs;
+    ULONGLONG            NextIdleProbeMs;
     // build 51 (audit #6): per-bridge copy telemetry (IPC thread only).
     ULONGLONG            StatCopyCount;
     ULONGLONG            StatCopySumHns;
@@ -306,6 +310,9 @@ class CAdapterCommon :
         //
         volatile LONG           m_CaptureGainQ16[VIRTUAL_CABLE_COUNT][2]; // Q16, 65536 = 0 dB
         volatile LONG           m_CaptureMute[VIRTUAL_CABLE_COUNT];       // 0 = unmuted
+        // build 55: count of capture streams currently in KSSTATE_RUN per Mic
+        // cable (see AddMicCaptureRef / IsMicCaptureActive).
+        volatile LONG           m_MicCaptureCount[VIRTUAL_CABLE_COUNT];
         ULONG                   m_ActiveSessionMask;                      // bits 0..15 => Sessions 1..16 present
 
         friend VOID VdIpcThreadProc(PVOID Context);
@@ -398,6 +405,8 @@ class CAdapterCommon :
 
         STDMETHODIMP_(volatile LONG *)  GetCaptureGainPtr(_In_ eDeviceType DeviceType);
         STDMETHODIMP_(volatile LONG *)  GetCaptureMutePtr(_In_ eDeviceType DeviceType);
+        STDMETHODIMP_(VOID)             AddMicCaptureRef(_In_ eDeviceType DeviceType, _In_ LONG Delta);
+        STDMETHODIMP_(BOOLEAN)          IsMicCaptureActive(_In_ ULONG CableIndex);
 
         // Publish the endpoint stream's negotiated format (build 12).
         STDMETHODIMP_(void)     SetEndpointFormat
@@ -1514,7 +1523,7 @@ VdIpcMapBridge(
     const ULONG align    = b->Shared->BlockAlign;
 
     const BOOLEAN channelsOk = (channels == 1 || channels == 2);
-    const BOOLEAN bitsOk     = (bits == 8 || bits == 16 || bits == 24 || bits == 32);
+    const BOOLEAN bitsOk     = (bits == 16 || bits == 24 || bits == 32);
     const BOOLEAN alignOk    = channelsOk && bitsOk &&
                                (bits % 8 == 0) &&
                                (align == BZ_FRAME_BYTES(channels, bits));
@@ -1542,6 +1551,9 @@ VdIpcMapBridge(
 
     // build 11 (Q16 gain) + build 20 note: b->LastDir deliberately stays 0 so
     // the first copy cycle resyncs the streams.
+    b->OpenBackoffMs      = 0;
+    b->NextOpenAttemptMs  = 0;
+    b->NextIdleProbeMs    = 0;
     return STATUS_SUCCESS;
 }
 
@@ -1646,7 +1658,8 @@ VdIpcPos64(
 
 VOID
 VdIpcCopy(
-    _Inout_ VD_IPC_BRIDGE* b
+    _Inout_ VD_IPC_BRIDGE* b,
+    _In_    BOOLEAN        micCaptureActive
 )
 {
     if (b == NULL || b->Shared == NULL || b->Ring == NULL || b->Scratch == NULL)
@@ -1843,6 +1856,24 @@ VdIpcCopy(
             return;
         }
 
+        // build 55: nobody is recording from this Mic cable.  Do not keep
+        // copying VST-TO-WDM audio into m_MicRingN (where it would fill the
+        // 512 KB ring, overflow every 5 ms and later replay ~1.8 s of stale
+        // history when a recorder starts).  Acknowledge the bytes in the mirror
+        // immediately, drop the kernel ring backlog, and wait until a capture
+        // stream enters KSSTATE_RUN.
+        if (!micCaptureActive)
+        {
+            const LONGLONG wpNow = VdIpcPos64(&b->Shared->WritePos);
+            const LONGLONG rpNow = VdIpcPos64(&b->Shared->ReadPos);
+            if (wpNow != rpNow)
+            {
+                InterlockedExchange64(&b->Shared->ReadPos, wpNow);
+                b->Ring->Reset();
+            }
+            return;
+        }
+
         const ULONGLONG rp = (ULONGLONG)VdIpcPos64(&b->Shared->ReadPos);
         const ULONGLONG wp = (ULONGLONG)VdIpcPos64(&b->Shared->WritePos);
 
@@ -1963,6 +1994,7 @@ VdIpcThreadProc(
     }
 
     ULONG openRetryMs = 0;
+    BOOLEAN statsWereActive = FALSE;
 
     LARGE_INTEGER delay;
     delay.QuadPart = -10000LL * VD_IPC_IDLE_MS;
@@ -2130,14 +2162,20 @@ VdIpcThreadProc(
             idleMs += elapsedMs;
         }
 
-        // build 48: retry unmapped bridges + drop zombie sections whose user-mode
-        // host has exited (~1500 ms idle, ~400 ms active).
+        // build 48/55: retry unmapped bridges + drop zombie sections whose user-mode
+        // host has exited (~1500 ms idle, ~400 ms active).  Unmapped bridges now
+        // back off individually while another channel is active (500 ms -> 1 s ->
+        // 2 s cap) and idle-owner handoff probes are throttled to 2 s per bridge;
+        // this avoids rescanning all 16 session directories every 400 ms.
         openRetryMs += elapsedMs;
         const ULONG retryPeriodMs = anyDir ? 400 : 1500;
         if (openRetryMs >= retryPeriodMs)
         {
             openRetryMs = 0;
             BOOLEAN needOpen = FALSE;
+            BOOLEAN needSessionProbe = FALSE;
+            ULONG   idleProbeMask = 0;
+
             for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
             {
                 VD_IPC_BRIDGE* b = &common->m_Ipc[i];
@@ -2174,53 +2212,103 @@ VdIpcThreadProc(
                             b->LastActiveMs = nowMs;
                         }
                         else if (nowMs >= b->LastActiveMs &&
-                                 (nowMs - b->LastActiveMs) >= 3000ULL)
+                                 (nowMs - b->LastActiveMs) >= 3000ULL &&
+                                 nowMs >= b->NextIdleProbeMs)
                         {
-                            common->m_ActiveSessionMask = VdProbeActiveSessionMask();
-                            HANDLE newSec = NULL;
-                            ULONG newDir = 0, newOwner = 0, newPid = 0;
-                            ULONGLONG newTick = 0;
-                            const ULONG skip = (b->LastOpenDir > 0) ? (b->LastOpenDir - 1) : MAXULONG;
-                            if (NT_SUCCESS(VdIpcSelectSection(b, common->m_ActiveSessionMask, skip, TRUE,
-                                                              &newSec, &newDir, &newOwner, &newPid, &newTick)) &&
-                                newSec != NULL)
-                            {
-                                VdIpcDropSection(b);
-                                b->Section = newSec;
-                                b->LastOpenDir = newDir + 1;
-                                b->OwnerSession = newOwner;
-                                b->OwnerPid = newPid;
-                                b->ClaimTick = newTick;
-                                b->ZombieStrikes = 0;
-                                NTSTATUS switchStatus = VdIpcMapBridge(b, common->m_ActiveSessionMask);
-                                common->m_IpcMapStatus[i] = (LONG)switchStatus;
-                                if (!NT_SUCCESS(switchStatus))
-                                {
-                                    needOpen = TRUE;
-                                }
-                            }
-                            else if (newSec != NULL)
-                            {
-                                ZwClose(newSec);
-                            }
+                            b->NextIdleProbeMs = nowMs + 2000ULL;
+                            idleProbeMask |= (1u << i);
+                            needSessionProbe = TRUE;
                         }
                     }
                 }
                 else if (b->Shared == NULL)
                 {
-                    needOpen = TRUE;
+                    if (!anyDir)
+                    {
+                        // Idle adapter: keep the original fast attach cadence.
+                        b->OpenBackoffMs     = 0;
+                        b->NextOpenAttemptMs = 0;
+                    }
+                    if (nowMs >= b->NextOpenAttemptMs)
+                    {
+                        needOpen = TRUE;
+                        needSessionProbe = TRUE;
+                    }
+                }
+            }
+
+            if (needSessionProbe)
+            {
+                common->m_ActiveSessionMask = VdProbeActiveSessionMask();
+            }
+
+            if (idleProbeMask != 0)
+            {
+                for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
+                {
+                    if ((idleProbeMask & (1u << i)) == 0)
+                    {
+                        continue;
+                    }
+                    VD_IPC_BRIDGE* b = &common->m_Ipc[i];
+                    if (b->Shared == NULL || b->Section == NULL)
+                    {
+                        continue;
+                    }
+                    HANDLE newSec = NULL;
+                    ULONG newDir = 0, newOwner = 0, newPid = 0;
+                    ULONGLONG newTick = 0;
+                    const ULONG skip = (b->LastOpenDir > 0) ? (b->LastOpenDir - 1) : MAXULONG;
+                    if (NT_SUCCESS(VdIpcSelectSection(b, common->m_ActiveSessionMask, skip, TRUE,
+                                                      &newSec, &newDir, &newOwner, &newPid, &newTick)) &&
+                        newSec != NULL)
+                    {
+                        VdIpcDropSection(b);
+                        b->Section = newSec;
+                        b->LastOpenDir = newDir + 1;
+                        b->OwnerSession = newOwner;
+                        b->OwnerPid = newPid;
+                        b->ClaimTick = newTick;
+                        b->ZombieStrikes = 0;
+                        NTSTATUS switchStatus = VdIpcMapBridge(b, common->m_ActiveSessionMask);
+                        common->m_IpcMapStatus[i] = (LONG)switchStatus;
+                        if (!NT_SUCCESS(switchStatus))
+                        {
+                            needOpen = TRUE;
+                        }
+                    }
+                    else if (newSec != NULL)
+                    {
+                        ZwClose(newSec);
+                    }
                 }
             }
 
             if (needOpen)
             {
-                common->m_ActiveSessionMask = VdProbeActiveSessionMask();
                 for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
                 {
-                    if (common->m_Ipc[i].Shared == NULL)
+                    VD_IPC_BRIDGE* b = &common->m_Ipc[i];
+                    if (b->Shared == NULL &&
+                        (nowMs >= b->NextOpenAttemptMs || !anyDir))
                     {
-                        NTSTATUS retryStatus = VdIpcMapBridge(&common->m_Ipc[i], common->m_ActiveSessionMask);
+                        NTSTATUS retryStatus = VdIpcMapBridge(b, common->m_ActiveSessionMask);
                         common->m_IpcMapStatus[i] = (LONG)retryStatus;
+                        if (NT_SUCCESS(retryStatus))
+                        {
+                            b->OpenBackoffMs     = 0;
+                            b->NextOpenAttemptMs = 0;
+                        }
+                        else if (anyDir)
+                        {
+                            if (b->OpenBackoffMs == 0)
+                                b->OpenBackoffMs = 500;
+                            else if (b->OpenBackoffMs < 1000)
+                                b->OpenBackoffMs = 1000;
+                            else
+                                b->OpenBackoffMs = 2000;
+                            b->NextOpenAttemptMs = nowMs + b->OpenBackoffMs;
+                        }
                     }
                 }
             }
@@ -2230,13 +2318,22 @@ VdIpcThreadProc(
             // re-publish the human-readable state whenever it really changed.
             common->PublishIpcStatusIfChanged();
 
-            // build 51 (audit #6): publish the telemetry block every 10 s.
-            if (common->m_IpcStatLastPublishMs == 0 ||
+            // build 51 (audit #6): publish the telemetry block every 10 s while
+            // audio is active, plus one final snapshot after the last bridge goes
+            // idle.  build 55: no periodic non-volatile registry writes while no
+            // plugin direction is active (saves idle disk hive flushes).
+            const BOOLEAN statsDue =
+                (common->m_IpcStatLastPublishMs == 0) ||
                 (nowMs >= common->m_IpcStatLastPublishMs &&
-                 (nowMs - common->m_IpcStatLastPublishMs) >= 10000ULL))
+                 (nowMs - common->m_IpcStatLastPublishMs) >= 10000ULL);
+            const BOOLEAN statsWanted =
+                statsDue &&
+                ((common->m_IpcStatLastPublishMs == 0) || anyDir || statsWereActive);
+            if (statsWanted)
             {
                 common->m_IpcStatLastPublishMs = nowMs;
                 common->PublishIpcStatsToRegistry();
+                statsWereActive = anyDir;
             }
         }
 
@@ -2251,7 +2348,9 @@ VdIpcThreadProc(
                 const ULONGLONG copyStartHns =
                     (dirForStats == VD_IPC_DIR_READ || dirForStats == VD_IPC_DIR_WRITE)
                         ? VdNowHns() : 0;
-                VdIpcCopy(b);
+                VdIpcCopy(b, (b->CableIndex > 0)
+                                 ? common->IsMicCaptureActive(b->CableIndex - 1)
+                                 : FALSE);
                 const ULONGLONG copyEndHns = (copyStartHns != 0) ? VdNowHns() : 0;
                 if (copyStartHns != 0 && copyEndHns > copyStartHns)
                 {
@@ -2616,6 +2715,7 @@ Return Value:
         m_CaptureGainQ16[c][0] = 65536;
         m_CaptureGainQ16[c][1] = 65536;
         m_CaptureMute[c]       = 0;
+        m_MicCaptureCount[c]   = 0;
     }
 
     InitializeListHead(&m_SubdeviceCache);
@@ -3433,6 +3533,42 @@ static ULONG MicCableIndex(_In_ eDeviceType DeviceType)
     }
 }
 
+// build 55: called from CMiniportWaveRTStream::SetState (non-paged code).
+#pragma code_seg()
+STDMETHODIMP_(VOID)
+CAdapterCommon::AddMicCaptureRef
+(
+    _In_ eDeviceType DeviceType,
+    _In_ LONG         Delta
+)
+{
+    const ULONG idx = MicCableIndex(DeviceType);
+    if (idx >= VIRTUAL_CABLE_COUNT)
+    {
+        return;
+    }
+    const LONG prev = InterlockedExchangeAdd((volatile LONG*)&m_MicCaptureCount[idx], Delta);
+    LONG now = prev + Delta;
+    if (now < 0)
+    {
+        InterlockedExchange((volatile LONG*)&m_MicCaptureCount[idx], 0);
+    }
+}
+
+STDMETHODIMP_(BOOLEAN)
+CAdapterCommon::IsMicCaptureActive
+(
+    _In_ ULONG CableIndex
+)
+{
+    if (CableIndex >= VIRTUAL_CABLE_COUNT)
+    {
+        return FALSE;
+    }
+    return (InterlockedCompareExchange((volatile LONG*)&m_MicCaptureCount[CableIndex], 0, 0) > 0)
+               ? TRUE : FALSE;
+}
+
 #pragma code_seg("PAGE")
 STDMETHODIMP_(void)
 CAdapterCommon::SetCaptureVolume
@@ -3665,7 +3801,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build54", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build55", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
@@ -3991,12 +4127,12 @@ CAdapterCommon::SetEndpointFormat
         return;
     }
     // D1-2 (2026-10-02): tighten the same field rules the IPC mirror enforces:
-    // Channels in {1,2}, BitsPerSample in {8,16,24,32}, and BlockAlign exactly
+    // Channels in {1,2}, BitsPerSample in {16,24,32}, and BlockAlign exactly
     // Channels * Bits/8.  Anything else is refused before it can reach the ring
     // or the shared header.
     const BOOLEAN channelsOk = (Channels == 1 || Channels == 2);
-    const BOOLEAN bitsOk     = (BitsPerSample == 8  || BitsPerSample == 16 ||
-                                BitsPerSample == 24 || BitsPerSample == 32);
+    const BOOLEAN bitsOk     = (BitsPerSample == 16 || BitsPerSample == 24 ||
+                                BitsPerSample == 32);
     if (!channelsOk || !bitsOk)
     {
         DPF(D_TERSE, ("[SetEndpointFormat] rejected ch %lu / bits %lu", Channels, BitsPerSample));

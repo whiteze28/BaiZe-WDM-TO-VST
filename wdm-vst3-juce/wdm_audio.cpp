@@ -606,7 +606,8 @@ class ScopedCom
 public:
     ScopedCom()
     {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        mHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const HRESULT hr = mHr;
         mCounted = (hr == S_OK || hr == S_FALSE);
         mUsable  = (mCounted || hr == RPC_E_CHANGED_MODE);
         // H3 (1.2.9): remember WHICH thread counted.  CoUninitialize() only
@@ -628,8 +629,10 @@ public:
     }
     // false -> COM is unusable on this thread, the caller must bail out.
     bool usable() const { return mUsable; }
+    HRESULT result() const { return mHr; }
 
 private:
+    HRESULT mHr = E_FAIL;
     bool  mCounted = false;
     bool  mUsable  = false;
     DWORD mThreadId = 0;
@@ -1451,8 +1454,7 @@ size_t WdmRingBuffer::discard(size_t bytes)
 WdmBridge::WdmBridge()
     : mDevice(nullptr), mClient(nullptr), mMixFormat(nullptr), mEvent(nullptr),
       mIpcFile(nullptr), mIpcBase(nullptr), mIpcShared(nullptr), mIpcMirror(nullptr),
-      mIpcReadPos(0), mIpcCable(0), mIpcJitterMs(kJitterMinMs),
-      mComCounted(false), mComThreadId(0),
+      mIpcReadPos(0), mIpcCable(0), mIpcWriterBusy(false), mIpcJitterMs(kJitterMinMs),
       mMode(WdmMode::WasapiExclusive),
       mLastFormatSerial(0)
 {
@@ -1676,6 +1678,7 @@ bool WdmBridge::open(const wchar_t* deviceName, bool capture, WdmMode mode,
 {
     close();
     mMode = mode;
+    mIpcWriterBusy = false;
 
     // 1.2.15: one entry line per open.  The 2026-12-07 field log had five
     // "IPC open refused ()" lines with an EMPTY reason and no "IPC: device="
@@ -1744,6 +1747,7 @@ bool WdmBridge::open(const wchar_t* deviceName, bool capture, WdmMode mode,
             {
                 const DWORD waitErr = GetLastError();
                 CloseHandle(hSem);
+                mIpcWriterBusy = true;
                 wdmLog("  IPC: Mic %d writer claim failed (wait=%lu, err=%lu)%s", cable,
                        (unsigned long)waitRc, (unsigned long)waitErr,
                        (waitRc == WAIT_TIMEOUT) ? " -- already claimed by another VST-TO-WDM writer" : "");
@@ -1997,23 +2001,13 @@ bool WdmBridge::open(const wchar_t* deviceName, bool capture, WdmMode mode,
 
     // ---- WASAPI (exclusive, event-driven) ----
     wdmLog("WdmBridge::open WASAPI device=[%ls] capture=%d loopback=%d", deviceName, capture, loopback);
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    // Only S_OK / S_FALSE mean WE incremented the thread's COM count (and close()
-    // must therefore call CoUninitialize).  RPC_E_CHANGED_MODE = the host already
-    // owns the apartment (STA UI thread): usable, but must NOT be uninitialised.
-    mComCounted = (hr == S_OK || hr == S_FALSE);
-    // H3 (1.2.9): record the thread that counted; close() only balances COM on
-    // that same thread.
-    mComThreadId = mComCounted ? GetCurrentThreadId() : 0;
-    if (hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE)
-    {
-        wdmLog("  CoInitializeEx failed hr=0x%08x", hr);
-        return false;
-    }
-
+    // build 55 (P1-1): COM is owned by the enclosing WdmCapture::open /
+    // WdmRender::open scope (ScopedCom) so calls made after this function
+    // returns (GetService/Start) remain on an initialized apartment, while the
+    // reference is balanced before the bridge can be retired on another thread.
     IMMDeviceEnumerator* enumerator = nullptr;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                          IID_PPV_ARGS(&enumerator));
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  IID_PPV_ARGS(&enumerator));
     if (FAILED(hr))
     {
         wdmLog("  CoCreateInstance MMDeviceEnumerator failed hr=0x%08x", hr);
@@ -2295,26 +2289,6 @@ void WdmBridge::close()
     mIpcSectionName.clear();
     mIpcDirection = VD_IPC_DIR_NONE;
     mSharedFormatValid.store(false, std::memory_order_release);
-    // H3 (1.2.9): balance CoInitializeEx only if OUR call counted AND only on the
-    // thread that counted -- CoUninitialize() unbinds the calling thread's
-    // apartment, so calling it from another thread (which is what happened once
-    // the bridge could be closed by whichever owner came last) decremented a
-    // count we never incremented, i.e. the HOST's.  Skipping it leaks one COM
-    // init on a thread that is going away, which is harmless.
-    if (mComCounted)
-    {
-        if (mComThreadId == GetCurrentThreadId())
-        {
-            CoUninitialize();
-        }
-        else
-        {
-            wdmLog("WdmBridge::close: COM counted on thread %lu, close on %lu -> skipping CoUninitialize",
-                   (unsigned long)mComThreadId, (unsigned long)GetCurrentThreadId());
-        }
-        mComCounted = false;
-        mComThreadId = 0;
-    }
     mOpen.store(false, std::memory_order_release);
     mReady.store(false, std::memory_order_release);
 }
@@ -2751,13 +2725,19 @@ void WdmCapture::prepare(int maxFrames)
         return;
     if (mPrepareFrames >= maxFrames && !mScratchInterleaved.empty())
         return;
+    // build 55 (P1-2): never reallocate while readFrames() may be touching the
+    // vectors.  New callbacks see the flag and return silence; once in-flight
+    // callbacks finish, prepare() owns the buffers exclusively.
+    WdmPrepareExclusiveScope exclusive(mPrepareGrowing);
+    while (mAudioCallCount.load(std::memory_order_seq_cst) != 0)
+        Sleep(0);
+
     mPrepareFrames = maxFrames;
     const int maxCh = 2;
-    // Pre-reserve up to 8x upsampling/downsampling (e.g. 192 kHz endpoint <->
-    // 44.1 kHz DAW) + resampler carry margin so readFrames() never allocates on
-    // the audio thread.
+    // Pre-reserve up to 24x resampling (192 kHz endpoint <-> 8 kHz host) +
+    // resampler carry margin so readFrames() never allocates on the audio thread.
     const size_t maxSrcFrames =
-        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 8 + 64;
+        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 24 + 64;
     mScratchInterleaved.assign(maxSrcFrames * maxCh + 1, 0.0f);
     mScratchPtrs.resize(static_cast<size_t>(maxCh), nullptr);
     for (int ch = 0; ch < maxCh; ++ch)
@@ -2772,8 +2752,20 @@ void WdmCapture::prepare(int maxFrames)
 
 bool WdmCapture::open(const wchar_t* deviceName, WdmMode mode, bool loopback)
 {
+    // build 55 (P1-1): balance COM at the end of THIS open scope (covers both
+    // WdmBridge::open and the subsequent GetService/Start calls).
+    ScopedCom openCom;
+    if (!openCom.usable())
+    {
+        setReason("CoInitializeEx failed hr=0x%08x", (unsigned)openCom.result());
+        return false;
+    }
+
     if (!WdmBridge::open(deviceName, true, mode, loopback))
         return false;
+
+    mWasapiLoopback = (mode == WdmMode::WasapiExclusive) ? loopback : false;
+    mWasapiLoopbackIdle.store(false, std::memory_order_relaxed);
 
     if (mode == WdmMode::WasapiExclusive)
     {
@@ -3009,6 +3001,7 @@ void WdmCapture::captureThread()
         bool      sawIdleInTick       = false;
         bool      adaptArmed          = false;
         bool      waitingForFill      = false;
+        bool      pendingResetAck     = false;
 
         while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
         {
@@ -3028,17 +3021,30 @@ void WdmCapture::captureThread()
                 intervalCopiedBytes = 0;
                 if (rateOrChansChanged)
                     mRing.discard(mRing.used());
-                // Wait briefly for the kernel to acknowledge our reset request so
-                // we do not align mIpcReadPos against pre-reset WritePos.
-                for (int w = 0; w < 20 && InterlockedCompareExchange(&mRun, 1, 1) == 1; ++w)
+                // build 55 (P2-1): wait for the kernel to acknowledge the reset
+                // request bit without timing out after 40 ms.  Until it is clear
+                // we skip copying and never align mIpcReadPos to a pre-reset head.
+                if ((mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
                 {
-                    if ((mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) == 0)
-                        break;
-                    Sleep(2);
+                    pendingResetAck = true;
                 }
-                mIpcReadPos = 0;
+                else
+                {
+                    mIpcReadPos = 0;
+                }
                 wdmLog("  IPC capture: chunks re-derived -> %d Hz / align %d / %lu bytes",
                        fmt.sampleRate, fmt.blockAlign, (unsigned long)chunkBytes);
+            }
+            if (pendingResetAck)
+            {
+                if (mIpcShared == nullptr ||
+                    (mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
+                {
+                    Sleep(2);
+                    continue;
+                }
+                pendingResetAck = false;
+                mIpcReadPos = 0;
             }
             if (data.empty() || convBuf.empty() || !fmt.valid())
             {
@@ -3316,26 +3322,65 @@ void WdmCapture::captureThread()
         return;
     }
 
-    // WASAPI exclusive capture (event-driven)
+    // WASAPI exclusive / loopback capture (event-driven)
     ScopedCom com;   // this is a fresh worker thread; balanced on scope exit
+    auto failWasapi = [&](const char* what, HRESULT hr)
+    {
+        wdmLog("  WASAPI capture: %s failed hr=0x%08x -- closing for reconnect",
+               what, (unsigned)hr);
+        setReason("WASAPI capture %s failed hr=0x%08x", what, (unsigned)hr);
+        mReady.store(false, std::memory_order_release);
+        mOpen.store(false, std::memory_order_release);
+        mWasapiLoopbackIdle.store(false, std::memory_order_relaxed);
+    };
     std::vector<float> convBuf;
     while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
     {
-        if (WaitForSingleObject(mEvent, 1000) != WAIT_OBJECT_0)
+        const DWORD waitRc = WaitForSingleObject(mEvent, 1000);
+        if (waitRc == WAIT_FAILED)
+        {
+            failWasapi("Wait", HRESULT_FROM_WIN32(GetLastError()));
+            break;
+        }
+        if (waitRc != WAIT_OBJECT_0)
+        {
+            // Shared-mode loopback produces no packets while the endpoint is
+            // silent.  Flag that benign idle state so readFrames() does not count
+            // continuous silence as playback underruns.
+            if (mWasapiLoopback)
+                mWasapiLoopbackIdle.store(true, std::memory_order_relaxed);
             continue;
+        }
+        mWasapiLoopbackIdle.store(false, std::memory_order_relaxed);
 
         const WdmFormatSnapshot fmt = fmtSnapshot();
         if (!fmt.valid())
             continue;
 
-        UINT32 packets = 0;
-        while (SUCCEEDED(mCapture->GetNextPacketSize(&packets)) && packets > 0)
+        bool fatal = false;
+        for (;;)
         {
+            UINT32 packets = 0;
+            HRESULT hr = mCapture->GetNextPacketSize(&packets);
+            if (FAILED(hr))
+            {
+                failWasapi("GetNextPacketSize", hr);
+                fatal = true;
+                break;
+            }
+            if (packets == 0)
+                break;
+
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            if (FAILED(mCapture->GetBuffer(&data, &frames, &flags, nullptr, nullptr)))
+            hr = mCapture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(hr))
+            {
+                failWasapi("GetBuffer", hr);
+                fatal = true;
                 break;
+            }
             if (frames > 0)
             {
                 const size_t want = static_cast<size_t>(frames) * fmt.channels;
@@ -3346,7 +3391,13 @@ void WdmCapture::captureThread()
                 }
                 catch (const std::bad_alloc&)
                 {
-                    mCapture->ReleaseBuffer(frames);
+                    hr = mCapture->ReleaseBuffer(frames);
+                    if (FAILED(hr))
+                    {
+                        failWasapi("ReleaseBuffer", hr);
+                        fatal = true;
+                        break;
+                    }
                     continue;
                 }
                 // P1-5 (1.2.13): a SILENT packet carries no usable payload.  The
@@ -3360,8 +3411,16 @@ void WdmCapture::captureThread()
                     formatToFloat(fmt, data, convBuf.data(), static_cast<int>(frames));
                 mRing.write(convBuf.data(), want * 4);
             }
-            mCapture->ReleaseBuffer(frames);
+            hr = mCapture->ReleaseBuffer(frames);
+            if (FAILED(hr))
+            {
+                failWasapi("ReleaseBuffer", hr);
+                fatal = true;
+                break;
+            }
         }
+        if (fatal)
+            break;
     }
     // ScopedCom (declared above) balances CoUninitialize here.
 }
@@ -3418,11 +3477,13 @@ void WdmCapture::readFrames(float** out, int frameCount)
 {
     if (!out || !out[0] || !out[1])
         return;
-    if (!isOpen() || frameCount <= 0)
+    if (frameCount <= 0)
+        return;
+    WdmAudioCallScope callScope(mAudioCallCount);
+    if (mPrepareGrowing.load(std::memory_order_seq_cst) || !isOpen())
     {
-        if (frameCount > 0)
-            for (int ch = 0; ch < 2; ++ch)
-                std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
+        for (int ch = 0; ch < 2; ++ch)
+            std::memset(out[ch], 0, static_cast<size_t>(frameCount) * 4);
         return;
     }
     // H2: while the IPC handshake is still running there is no format to decode
@@ -3545,7 +3606,11 @@ void WdmCapture::readFrames(float** out, int frameCount)
                         static_cast<size_t>(ch)];
             if (haveFloats < wantFloats)
             {
-                mUnderruns.fetch_add(1, std::memory_order_relaxed);
+                if (!(mMode == WdmMode::WasapiExclusive && mWasapiLoopback &&
+                      mWasapiLoopbackIdle.load(std::memory_order_relaxed)))
+                {
+                    mUnderruns.fetch_add(1, std::memory_order_relaxed);
+                }
                 mInUnderrun = true;
                 softFillUnderrun(mScratchInterleaved.data(), haveFloats, wantFloats, chans,
                                  mLastFrame, fmt.sampleRate * kFadeOutMs / 1000);
@@ -3616,7 +3681,11 @@ void WdmCapture::readFrames(float** out, int frameCount)
                     (haveFrames - 1) * static_cast<size_t>(chans) + static_cast<size_t>(ch)];
         if (haveFloats < wantFloats)
         {
-            mUnderruns.fetch_add(1, std::memory_order_relaxed);
+            if (!(mMode == WdmMode::WasapiExclusive && mWasapiLoopback &&
+                  mWasapiLoopbackIdle.load(std::memory_order_relaxed)))
+            {
+                mUnderruns.fetch_add(1, std::memory_order_relaxed);
+            }
             mInUnderrun = true;
             softFillUnderrun(mScratchInterleaved.data(), haveFloats, wantFloats, chans,
                              mLastFrame, fmt.sampleRate * kFadeOutMs / 1000);
@@ -3661,6 +3730,14 @@ WdmRender::~WdmRender()
 
 bool WdmRender::open(const wchar_t* deviceName, WdmMode mode)
 {
+    // build 55 (P1-1): balanced COM scope covering base open + GetService/Start.
+    ScopedCom openCom;
+    if (!openCom.usable())
+    {
+        setReason("CoInitializeEx failed hr=0x%08x", (unsigned)openCom.result());
+        return false;
+    }
+
     if (!WdmBridge::open(deviceName, false, mode))
         return false;
 
@@ -3742,6 +3819,43 @@ void WdmRender::teardown()
         mRender = nullptr;
     }
     WdmBridge::close();
+}
+
+// build 55 (P1-4): stop the render worker and release the Mic writer semaphore
+// before the bridge itself is retired.  This lets the same VST-TO-WDM instance
+// switch 1 -> 2 -> 1 within the 200 ms retire grace window without colliding
+// with its own old Local\BaiZeMicWriter_N.  The bridge object stays alive for
+// the audio-thread grace period; only its worker and writer guard are released.
+bool WdmRender::stopWorkerAndReleaseWriter()
+{
+    InterlockedExchange(&mRun, 0);
+    if (mLeaked.load(std::memory_order_acquire))
+        return false;
+
+    if (mThread)
+    {
+        SetEvent(mEvent);
+        const DWORD wait = WaitForSingleObject(mThread, kThreadJoinTimeoutMs);
+        if (wait == WAIT_OBJECT_0)
+        {
+            CloseHandle(mThread);
+            mThread = nullptr;
+        }
+        else
+        {
+            CloseHandle(mThread);
+            mThread = nullptr;
+            mLeaked.store(true, std::memory_order_release);
+            return false;
+        }
+    }
+    if (mIpcWriterSem != nullptr)
+    {
+        ReleaseSemaphore(mIpcWriterSem, 1, nullptr);
+        CloseHandle(mIpcWriterSem);
+        mIpcWriterSem = nullptr;
+    }
+    return true;
 }
 
 DWORD WINAPI WdmRender::renderThreadProc(LPVOID p)
@@ -3855,6 +3969,7 @@ void WdmRender::renderThread()
         unsigned  lastLoggedOversized = 0;
         ULONGLONG lastLogTick        = GetTickCount64();
         ULONGLONG lastActiveTick     = lastLogTick;
+        bool      pendingResetAck    = false;
 
         while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
         {
@@ -3873,17 +3988,26 @@ void WdmRender::renderThread()
                 recompute(fmt);
                 if (rateOrChansChanged)
                     mRing.discard(mRing.used());
-                for (int w = 0; w < 20 && InterlockedCompareExchange(&mRun, 1, 1) == 1; ++w)
-                {
-                    if ((mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) == 0)
-                        break;
-                    Sleep(2);
-                }
+                // build 55 (P2-1): do not time out after 40 ms and write while the
+                // driver is still resetting the pair; wait for the ack before any
+                // mirror write.
+                if ((mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
+                    pendingResetAck = true;
                 // M4: the mirror now holds two byte layouts, but we must NOT zero
                 // the driver's cursors.  refreshIpcFormat() already set the reset
                 // request bit + bumped FormatSerial for the driver to act on.
                 wdmLog("  IPC render: chunks re-derived -> %d Hz / align %d / %lu bytes (reset requested)",
                        fmt.sampleRate, fmt.blockAlign, (unsigned long)chunkBytes);
+            }
+            if (pendingResetAck)
+            {
+                if (mIpcShared == nullptr ||
+                    (mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
+                {
+                    Sleep(2);
+                    continue;
+                }
+                pendingResetAck = false;
             }
             if (data.empty() || convBuf.empty() || !fmt.valid())
             {
@@ -3891,12 +4015,18 @@ void WdmRender::renderThread()
                 continue;
             }
 
-            // P1-4: drop stale backlog if the ring grew past half capacity
-            // (e.g. after a DAW stall / driver pause) so latency self-heals.
+            // P1-4/build 55: drop stale backlog once the ring holds more than
+            // ~40 ms (or two chunks, whichever is larger) so latency self-heals
+            // instead of waiting for the old 341 ms half-capacity threshold.
             const size_t chunkFloatBytes = static_cast<size_t>(chunkFrames) *
                                            static_cast<size_t>(fmt.channels) * 4;
+            const size_t fortyMsBytes =
+                static_cast<size_t>(fmt.sampleRate / 1000) * 40u *
+                static_cast<size_t>(fmt.channels) * 4u;
+            const size_t backlogTarget = vdMax(chunkFloatBytes * 2, fortyMsBytes);
+            const size_t backlogLimit  = vdMin(mRing.capacity() / 2, backlogTarget);
             const size_t usedBytes = mRing.used();
-            if (usedBytes > mRing.capacity() / 2 && usedBytes > chunkFloatBytes * 2)
+            if (usedBytes > backlogLimit)
             {
                 size_t drop = usedBytes - chunkFloatBytes * 2;
                 const size_t frameFloatBytes = static_cast<size_t>(fmt.channels) * 4;
@@ -3974,13 +4104,32 @@ void WdmRender::renderThread()
 
     // WASAPI exclusive render (event-driven)
     ScopedCom com;   // this is a fresh worker thread; balanced on scope exit
+    auto failWasapi = [&](const char* what, HRESULT hr)
+    {
+        wdmLog("  WASAPI render: %s failed hr=0x%08x -- closing for reconnect",
+               what, (unsigned)hr);
+        setReason("WASAPI render %s failed hr=0x%08x", what, (unsigned)hr);
+        mReady.store(false, std::memory_order_release);
+        mOpen.store(false, std::memory_order_release);
+    };
     UINT32 bufferFrames = 0;
-    mClient->GetBufferSize(&bufferFrames);
+    HRESULT hr = mClient->GetBufferSize(&bufferFrames);
+    if (FAILED(hr))
+    {
+        failWasapi("GetBufferSize", hr);
+        return;
+    }
     std::vector<float> convBuf;
 
     while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
     {
-        if (WaitForSingleObject(mEvent, 1000) != WAIT_OBJECT_0)
+        const DWORD waitRc = WaitForSingleObject(mEvent, 1000);
+        if (waitRc == WAIT_FAILED)
+        {
+            failWasapi("Wait", HRESULT_FROM_WIN32(GetLastError()));
+            break;
+        }
+        if (waitRc != WAIT_OBJECT_0)
             continue;
 
         const WdmFormatSnapshot fmt = fmtSnapshot();
@@ -3988,7 +4137,12 @@ void WdmRender::renderThread()
             continue;
 
         UINT32 padding = 0;
-        mClient->GetCurrentPadding(&padding);
+        hr = mClient->GetCurrentPadding(&padding);
+        if (FAILED(hr))
+        {
+            failWasapi("GetCurrentPadding", hr);
+            break;
+        }
         UINT32 avail = bufferFrames > padding ? bufferFrames - padding : 0;
         if (avail == 0)
             continue;
@@ -4006,10 +4160,23 @@ void WdmRender::renderThread()
         mRing.read(convBuf.data(), availFloats * 4);
 
         BYTE* dst = nullptr;
-        if (SUCCEEDED(mRender->GetBuffer(avail, &dst)))
+        hr = mRender->GetBuffer(avail, &dst);
+        if (FAILED(hr))
         {
-            floatToFormat(fmt, convBuf.data(), dst, static_cast<int>(avail));
-            mRender->ReleaseBuffer(avail, 0);
+            failWasapi("GetBuffer", hr);
+            break;
+        }
+        if (dst == nullptr)
+        {
+            failWasapi("GetBuffer", E_POINTER);
+            break;
+        }
+        floatToFormat(fmt, convBuf.data(), dst, static_cast<int>(avail));
+        hr = mRender->ReleaseBuffer(avail, 0);
+        if (FAILED(hr))
+        {
+            failWasapi("ReleaseBuffer", hr);
+            break;
         }
     }
     // ScopedCom (declared above) balances CoUninitialize here.
@@ -4064,17 +4231,21 @@ void WdmRender::prepare(int maxFrames)
         return;
     if (mPrepareFrames >= maxFrames && !mScratchBlock.empty())
         return;
+    // build 55 (P1-2): coordinate with writeFrames() before reallocating.
+    WdmPrepareExclusiveScope exclusive(mPrepareGrowing);
+    while (mAudioCallCount.load(std::memory_order_seq_cst) != 0)
+        Sleep(0);
+
     mPrepareFrames = maxFrames;
     const int maxCh = 2;
     mScratchBlock.assign(static_cast<size_t>(maxFrames) * maxCh, 0.0f);
-    // The resampled output can be longer than the project block (endpoint rate >
-    // project rate), the source can be longer still (the interpolator consumes
-    // ~needOut * ratio frames).  Reserve generously; the audio path only grows
-    // these if a block exceeds it.
+    // Reserve up to 24x resampling (8 kHz host <-> 192 kHz endpoint) plus carry.
+    // The resampled output can be longer than the project block; the source
+    // buffer only ever needs totalIn + margin (<= maxFrames + carry + margin).
     const size_t resampledFrames =
-        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 8 + 64;
+        (static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry)) * 24 + 64;
     mScratchResampled.assign(resampledFrames * maxCh, 0.0f);
-    mScratchSrc.assign(resampledFrames * 8 + 64, 0.0f);
+    mScratchSrc.assign(static_cast<size_t>(maxFrames) + static_cast<size_t>(kResampleMaxCarry) + 64, 0.0f);
     mScratchTmp.assign(resampledFrames, 0.0f);
     mScratchPtrs.resize(static_cast<size_t>(maxCh), nullptr);
     // P1-3 (1.2.12): the per-channel carry, reserved up front (no audio-thread alloc).
@@ -4086,6 +4257,9 @@ void WdmRender::prepare(int maxFrames)
 void WdmRender::writeFrames(float** in, int frameCount)
 {
     if (!isOpen() || !in || frameCount <= 0)
+        return;
+    WdmAudioCallScope callScope(mAudioCallCount);
+    if (mPrepareGrowing.load(std::memory_order_seq_cst))
         return;
     // H2: no format to convert with until the handshake completed.
     if (mMode == WdmMode::IpcSharedMemory && !isReady())

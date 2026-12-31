@@ -730,10 +730,10 @@ public:
                                 : "WASAPI",
                             mIsTx ? WdmUi::colTxOrange : WdmUi::colInk)
     {
-        juce::LookAndFeel::getDefaultLookAndFeel()
-            .setDefaultSansSerifTypefaceName("Microsoft YaHei");
-        juce::LookAndFeel::getDefaultLookAndFeel().setColour(
-            juce::ResizableWindow::backgroundColourId, WdmUi::colBg);
+        // build 55 (P1-3): never mutate JUCE's process-global default LookAndFeel
+        // from a plug-in editor.  Bind our private LookAndFeel to this UI subtree
+        // (child controls already explicitly use mLook) and detach it in dtor.
+        setLookAndFeel(&mLook);
 
         // ---- header ---------------------------------------------------------
         mDirTag.setJustificationType(juce::Justification::centred);
@@ -881,6 +881,7 @@ public:
         mEnumCv.notify_all();
         if (mEnumThread.joinable())
             mEnumThread.join();
+        setLookAndFeel(nullptr);
     }
 
     void setScaleFactor(int pct)

@@ -54,6 +54,12 @@ Return Value:
         m_bRundownInitialized = FALSE;
     }
 
+    if (m_bCaptureRefHeld && m_pMiniport != NULL)
+    {
+        m_pMiniport->GetAdapterCommObj()->AddMicCaptureRef(m_pMiniport->GetDeviceType(), -1);
+        m_bCaptureRefHeld = FALSE;
+    }
+
     // D1-9 (2026-10-02): TEAR DOWN THE TIMER BEFORE RELEASING MINIPORT / BUFFERS.
     if (m_pNotificationTimer)
     {
@@ -217,6 +223,7 @@ Return Value:
     ExInitializeRundownProtection(&m_StreamRundown);
     m_bRundownInitialized = TRUE;
     m_bCapture = FALSE;
+    m_bCaptureRefHeld = FALSE;
     m_pLoopbackBuffer = NULL;
     m_pCaptureGain = NULL;
     m_pCaptureMute = NULL;
@@ -1468,6 +1475,16 @@ NTSTATUS CMiniportWaveRTStream::SetState
 
     // Spew an event for a pin state change request from portcls
     //Event type: eMINIPORT_PIN_STATE
+
+    // build 55: any state other than RUN means no application is consuming the
+    // Mic ring.  Release the active-capture reference so the IPC bridge stops
+    // filling m_MicRingN (and drops authoring data into the mirror).
+    if (State_ != KSSTATE_RUN && m_bCapture && m_bCaptureRefHeld && m_pMiniport != NULL)
+    {
+        m_pMiniport->GetAdapterCommObj()->AddMicCaptureRef(m_pMiniport->GetDeviceType(), -1);
+        m_bCaptureRefHeld = FALSE;
+    }
+
     switch (State_)
     {
         case KSSTATE_STOP:
@@ -1508,6 +1525,11 @@ NTSTATUS CMiniportWaveRTStream::SetState
             m_KsState = State_;
 
             KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+            // build 55: a stopped Mic stream discards its leftover ring data.
+            if (m_bCapture && m_pLoopbackBuffer != NULL)
+            {
+                m_pLoopbackBuffer->Reset();
+            }
             break;
 
         case KSSTATE_ACQUIRE:
@@ -1560,6 +1582,18 @@ NTSTATUS CMiniportWaveRTStream::SetState
             break;
 
         case KSSTATE_RUN:
+            // build 55: every (re)start of a Mic capture stream begins with an
+            // EMPTY ring.  Drop any history accumulated before recording started
+            // and tell the IPC bridge that a consumer is now present.
+            if (m_bCapture && m_pLoopbackBuffer != NULL)
+            {
+                m_pLoopbackBuffer->Reset();
+            }
+            if (m_bCapture && !m_bCaptureRefHeld && m_pMiniport != NULL)
+            {
+                m_pMiniport->GetAdapterCommObj()->AddMicCaptureRef(m_pMiniport->GetDeviceType(), +1);
+                m_bCaptureRefHeld = TRUE;
+            }
             // Start DMA
             {
                 LARGE_INTEGER ullPerfCounterTemp;
@@ -1650,9 +1684,12 @@ VOID CMiniportWaveRTStream::UpdatePosition
         ((ULONGLONG)m_ulDmaMovementRate * TimeElapsedInMS) + (ULONGLONG)m_byteDisplacementCarryForward;
     ULONGLONG disp64 = totalBytes / 1000ULL;
     m_byteDisplacementCarryForward = (ULONG)(totalBytes % 1000ULL);
-    if (disp64 > (ULONGLONG)m_ulDmaBufferSize * 2ULL)
+    if (disp64 > (ULONGLONG)m_ulDmaBufferSize)
     {
-        disp64 = (ULONGLONG)m_ulDmaBufferSize * 2ULL;
+        // build 55: clamp to ONE DMA buffer period.  Clamping to 2x made a
+        // long system stall copy the same DMA ring twice inside one DPC (and
+        // double-advance the capture/loopback position).
+        disp64 = (ULONGLONG)m_ulDmaBufferSize;
     }
     ULONG ByteDisplacement = (ULONG)disp64;
 

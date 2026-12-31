@@ -85,6 +85,7 @@ protected:
     CMiniportWaveRT*            m_pMiniport;
     ULONG                       m_ulPin;
     BOOLEAN                     m_bCapture;
+    BOOLEAN                     m_bCaptureRefHeld;   // build 55: AdapterCommon Mic capture RUN ref held
     BOOLEAN                     m_bUnregisterStream;
     ULONG                       m_ulDmaBufferSize;
     BYTE*                       m_pDmaBuffer;
