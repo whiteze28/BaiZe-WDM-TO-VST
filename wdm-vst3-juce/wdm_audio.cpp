@@ -514,6 +514,38 @@ struct AudioThreadPriority
     }
 };
 
+// build 57 (OPT-7): per-worker 1 ms timer-resolution guard.  Previously each
+// IPC worker thread held timeBeginPeriod(1) for its entire lifetime, including
+// long silent stretches, pinning the whole process/system timer tick at 1 ms
+// even while idle.  The worker now releases the request before its 8 ms
+// idle sleep and re-acquires it as soon as audio activity resumes; balanced
+// enter/leave calls keep the Windows per-process request count exact.
+struct ScopedTimerResolution
+{
+    bool active = false;
+
+    void enter()
+    {
+        if (active)
+            return;
+        if (timeBeginPeriod(1) == TIMERR_NOERROR)
+            active = true;
+    }
+
+    void leave()
+    {
+        if (!active)
+            return;
+        timeEndPeriod(1);
+        active = false;
+    }
+
+    ~ScopedTimerResolution()
+    {
+        leave();
+    }
+};
+
 // build 35 (1.2.13) + 1.2.32: replace the zero-filled tail of a short ring read
 // with the last real frame, ramped down over ~2 ms, and decay lastFrame to 0
 // so subsequent empty blocks never re-emit the same non-zero tail as a buzz.
@@ -2941,7 +2973,10 @@ void WdmCapture::captureThread()
             return;
         }
 
-        timeBeginPeriod(1);      // 1 ms Sleep granularity (see renderThread note)
+        // build 57 (OPT-7): acquire 1 ms granularity only while active; idle
+        // pollSleep() releases it around the 8 ms low-power wait below.
+        ScopedTimerResolution timerRes;
+        timerRes.enter();
 
         WdmFormatSnapshot fmt = mSharedFormat;
         ULONG chunkFrames = 0;
@@ -3003,6 +3038,20 @@ void WdmCapture::captureThread()
         bool      waitingForFill      = false;
         bool      pendingResetAck     = false;
 
+        auto idlePollSleep = [&](ULONGLONG nowTicks)
+        {
+            if (nowTicks - lastWpAdvanceTick >= 100)
+            {
+                timerRes.leave();
+                Sleep(8);
+            }
+            else
+            {
+                timerRes.enter();
+                Sleep(1);
+            }
+        };
+
         while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
         {
             drainFormatLog();
@@ -3012,6 +3061,7 @@ void WdmCapture::captureThread()
             if (cur.sequence != fmt.sequence || cur.sampleRate != fmt.sampleRate ||
                 cur.channels != fmt.channels || cur.blockAlign != fmt.blockAlign)
             {
+                timerRes.enter();
                 const bool rateOrChansChanged = (cur.sampleRate != fmt.sampleRate || cur.channels != fmt.channels);
                 fmt = cur;
                 mFormatChanged.store(0, std::memory_order_release);
@@ -3040,6 +3090,7 @@ void WdmCapture::captureThread()
                 if (mIpcShared == nullptr ||
                     (mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
                 {
+                    timerRes.enter();
                     Sleep(2);
                     continue;
                 }
@@ -3058,6 +3109,7 @@ void WdmCapture::captureThread()
             {
                 prevWp = wp;
                 lastWpAdvanceTick = now;
+                timerRes.enter();   // audio resumed: restore 1 ms Sleep granularity
             }
             else if (now - lastWpAdvanceTick >= 40)
             {
@@ -3206,7 +3258,7 @@ void WdmCapture::captureThread()
             {
                 if (wp <= static_cast<LONG64>(jitterBytes))
                 {
-                    Sleep((now - lastWpAdvanceTick >= 100) ? 8 : 1);
+                    idlePollSleep(now);
                     continue;
                 }
                 LONG64 aligned = wp - static_cast<LONG64>(jitterBytes);
@@ -3234,7 +3286,7 @@ void WdmCapture::captureThread()
             {
                 if (avail < static_cast<LONG64>(jitterBytes))
                 {
-                    Sleep((now - lastWpAdvanceTick >= 100) ? 8 : 1);
+                    idlePollSleep(now);
                     continue;
                 }
                 waitingForFill = false;
@@ -3315,10 +3367,10 @@ void WdmCapture::captureThread()
             }
             else
             {
-                Sleep((now - lastWpAdvanceTick >= 100) ? 8 : 1);
+                idlePollSleep(now);
             }
         }
-        timeEndPeriod(1);
+        timerRes.leave();
         return;
     }
 
@@ -3937,7 +3989,10 @@ void WdmRender::renderThread()
             return;
         }
 
-        timeBeginPeriod(1);
+        // build 57 (OPT-7): see captureThread(); idle pollSleep() releases the
+        // 1 ms timer request while the host is silent.
+        ScopedTimerResolution timerRes;
+        timerRes.enter();
         WdmFormatSnapshot fmt = mSharedFormat;
         ULONG chunkFrames = 0;
         ULONG chunkBytes  = 0;
@@ -3978,6 +4033,20 @@ void WdmRender::renderThread()
         ULONGLONG lastActiveTick     = lastLogTick;
         bool      pendingResetAck    = false;
 
+        auto idlePollSleep = [&](ULONGLONG nowTicks)
+        {
+            if (nowTicks - lastActiveTick >= 100)
+            {
+                timerRes.leave();
+                Sleep(8);
+            }
+            else
+            {
+                timerRes.enter();
+                Sleep(1);
+            }
+        };
+
         while (InterlockedCompareExchange(&mRun, 1, 1) == 1)
         {
             drainFormatLog();
@@ -3989,6 +4058,7 @@ void WdmRender::renderThread()
             if (cur.sequence != fmt.sequence || cur.sampleRate != fmt.sampleRate ||
                 cur.channels != fmt.channels || cur.blockAlign != fmt.blockAlign)
             {
+                timerRes.enter();
                 const bool rateOrChansChanged = (cur.sampleRate != fmt.sampleRate || cur.channels != fmt.channels);
                 fmt = cur;
                 mFormatChanged.store(0, std::memory_order_release);
@@ -4011,6 +4081,7 @@ void WdmRender::renderThread()
                 if (mIpcShared == nullptr ||
                     (mIpcShared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
                 {
+                    timerRes.enter();
                     Sleep(2);
                     continue;
                 }
@@ -4048,9 +4119,10 @@ void WdmRender::renderThread()
             // Wait for a full chunk from the DAW (writeFrames) before writing.
             if (mRing.used() < chunkFloatBytes)
             {
-                Sleep((now - lastActiveTick >= 100) ? 8 : 1);
+                idlePollSleep(now);
                 continue;
             }
+            timerRes.enter();   // DAW audio resumed: restore 1 ms granularity
             lastActiveTick = now;
 
             // Validate RingSize before indexing mIpcMirror.
@@ -4068,6 +4140,7 @@ void WdmRender::renderThread()
             const LONG64 rp = mIpcShared->ReadPos;
             if (wp - rp > static_cast<LONG64>(ringSize - chunkBytes))
             {
+                timerRes.enter();
                 Sleep(1);
                 continue;
             }
@@ -4105,7 +4178,7 @@ void WdmRender::renderThread()
             // NOTE: no Sleep here -- drain the next ready chunk immediately so
             // the plugin-side ring can never overflow.
         }
-        timeEndPeriod(1);
+        timerRes.leave();
         return;
     }
 

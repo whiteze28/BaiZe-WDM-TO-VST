@@ -5,6 +5,7 @@
 
 #include <JuceHeader.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -77,8 +78,17 @@ class BaiZeBackend
 {
 public:
     BaiZeBackend();
+    ~BaiZeBackend();
+
+    BaiZeBackend(const BaiZeBackend&) = delete;
+    BaiZeBackend& operator=(const BaiZeBackend&) = delete;
 
     SystemSnapshot probeSystem(bool fullRefresh = true);
+
+    // build 57 (OPT-6): called from the PnP notification callback when an audio
+    // endpoint arrives or disappears, so the next probe refreshes static data
+    // only on a real device change instead of every 10 seconds.
+    void markDevicesDirty() { mDevicesDirty.store(true, std::memory_order_release); }
 
     ActionResult renameEndpoints(const std::array<juce::String, 8>& targetNames);
     ActionResult setAllDefaultFormat(int sampleRate, int bitsPerSample);
@@ -93,9 +103,16 @@ public:
     static std::array<juce::String, 8> defaultNames();
 
 private:
+    void ensureDeviceNotifications();
+
     std::array<uint64_t, 8>      mLastWritePos {};
     bool                         mHasCachedStatic = false;
     DriverOverview               mCachedOverview;
     std::array<ChannelStatus, 8> mCachedStaticChannels;
     int                          mCachedActiveEndpoints = 0;
+
+    std::atomic<bool>            mDevicesDirty { false };
+    bool                         mNotifyInitialised = false;
+    void*                        mNotifyRender = nullptr;
+    void*                        mNotifyCapture = nullptr;
 };

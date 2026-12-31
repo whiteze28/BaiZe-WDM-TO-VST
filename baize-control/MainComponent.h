@@ -21,6 +21,7 @@ public:
     ChannelRowWidget(int index, std::function<void(int)> onApplySingle);
 
     void updateFromStatus(const ChannelStatus& st, bool syncEditorText);
+    void setBusy(bool busy);
     juce::String getEditedName() const;
     void setEditedName(const juce::String& name);
 
@@ -56,11 +57,14 @@ private:
     void applySnapshot(SystemSnapshot snap, bool syncNameEditors);
 
     void handleElevate();
+    void handleManualRefresh();
     void handleApplyAllNames();
     void handleApplySingleName(int index);
+    void startRenameAsync(std::array<juce::String, 8> targets);
     void handleResetDefaultNames();
     void handleSetDefaultFormat(int bitsPerSample);
     void handleExportDiag();
+    void setActionBusy(bool busy);
 
     void handleCheckUpdate();
     void handleDownloadUpdate();
@@ -77,6 +81,7 @@ private:
     // Header buttons
     juce::TextButton mElevateBtn;
     juce::TextButton mSoundPanelBtn;
+    juce::TextButton mRefreshBtn;
     juce::TextButton mFormatBtn;
     juce::TextButton mFormat32Btn;
     juce::TextButton mDiagBtn;
@@ -99,6 +104,7 @@ private:
 
     UpdateCheckOutcome mLastUpdateCheck;
     std::atomic<bool>  mUpdateBusy { false };
+    std::atomic<bool>  mActionBusy { false };
 
     juce::String mStatusFooter;
     bool mStatusIsError = false;
@@ -115,5 +121,4 @@ private:
     bool                    mPendingSyncNames = false;
     SystemSnapshot          mPendingSnapshot;
     int                     mProbeTick = 0;
-    int                     mFullProbeDiv = 0;
 };

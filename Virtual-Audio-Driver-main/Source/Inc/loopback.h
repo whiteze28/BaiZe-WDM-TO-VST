@@ -403,6 +403,64 @@ public:
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
 
+    // build 57 (OPT-1): combined "current write position + copy everything
+    // available since `from`" under ONE spinlock acquisition.  The IPC bridge
+    // used to call WritePosition() (lock #1), then ReadRange() (lock #2) per
+    // 2 ms cycle, and VdIpcThreadProc's pre-scan took a third lock via
+    // WritePosition().  Copying into `pData` (non-paged scratch) happens while
+    // the ring lock is held, exactly like ReadRange did; the caller copies
+    // from the scratch to the pageable mirror afterwards outside the lock.
+    // If the producer has lapped the ring (new bytes > maxDistance or > ring
+    // size), no bytes are copied and *outBytes stays 0 so the caller can
+    // resync to the returned write position.
+    ULONGLONG ReadAvailable(
+        _In_ ULONGLONG from,
+        _In_ ULONG frameAlign,
+        _In_ ULONG maxBytes,
+        _In_ ULONGLONG maxDistance,
+        _Out_writes_bytes_(maxBytes) PBYTE pData,
+        _Out_ ULONG* outBytes
+    )
+    {
+        if (outBytes != NULL)
+        {
+            *outBytes = 0;
+        }
+        if (!m_bInitialized)
+        {
+            return 0;
+        }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+        const ULONGLONG wp = m_ullWritePos;
+        if (pData != NULL && outBytes != NULL && maxBytes > 0 && wp > from)
+        {
+            const ULONGLONG newBytes = wp - from;
+            if (newBytes <= maxDistance && newBytes <= m_ulBufferSize)
+            {
+                ULONG bytes = (ULONG)min(newBytes, (ULONGLONG)maxBytes);
+                if (frameAlign > 1)
+                {
+                    bytes -= (bytes % frameAlign);
+                }
+                if (bytes > 0)
+                {
+                    const ULONG offset = (ULONG)(from & m_ulMask);
+                    const ULONG first  = min(bytes, m_ulBufferSize - offset);
+                    RtlCopyMemory(pData, m_pBuffer + offset, first);
+                    if (first < bytes)
+                    {
+                        RtlCopyMemory(pData + first, m_pBuffer, bytes - first);
+                    }
+                    *outBytes = bytes;
+                }
+            }
+        }
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+        return wp;
+    }
+
     // Consumer side.  Called from the capture stream's timer DPC (DISPATCH_LEVEL).
     VOID Read(
         _Out_writes_bytes_(Bytes) PBYTE pData,

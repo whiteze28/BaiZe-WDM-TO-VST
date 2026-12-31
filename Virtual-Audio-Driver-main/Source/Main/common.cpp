@@ -198,6 +198,10 @@ typedef struct _VD_IPC_BRIDGE
     ULONG                CableIndex;   // 1..4
     ULONG                LastOpenDir;  // D2-2: candidate index (1-based) that worked last
     ULONG                ZombieStrikes;// consecutive dead-section polls while attached
+    // build 57 (OPT-1): traffic hint for the pre-scan (avoids a ring spinlock
+    // per cycle) and one-shot idle-Mic ring reset latch.
+    BOOLEAN              LastReadCopied;
+    BOOLEAN              MicIdleResetDone;
     // build 51 (audit #4): explicit session binding / ownership metadata.
     ULONG                OwnerSession; // 1..16, 0 = legacy/global namespace
     ULONG                OwnerPid;     // plugin process id from claim (0 unknown)
@@ -1704,6 +1708,7 @@ VdIpcCopy(
     if (dir != b->LastDir)
     {
         b->LastDir = dir;
+        b->LastReadCopied = FALSE;
         if (dir == VD_IPC_DIR_READ)
         {
             b->LastRingPos = b->Ring->WritePosition();   // drop pre-existing backlog
@@ -1712,6 +1717,7 @@ VdIpcCopy(
         else if (dir == VD_IPC_DIR_WRITE)
         {
             b->Ring->Reset();                            // drop stale ring audio
+            b->MicIdleResetDone = FALSE;
             InterlockedExchange64(&b->Shared->WritePos, 0);
             InterlockedExchange64(&b->Shared->ReadPos, 0);
         }
@@ -1739,6 +1745,7 @@ VdIpcCopy(
     // re-running the resync path above on the next cycle would reset twice.
     if (resetRequested)
     {
+        b->LastReadCopied = FALSE;
         if (dir == VD_IPC_DIR_READ)
         {
             b->LastRingPos = b->Ring->WritePosition();
@@ -1746,6 +1753,7 @@ VdIpcCopy(
         else if (dir == VD_IPC_DIR_WRITE)
         {
             b->Ring->Reset();
+            b->MicIdleResetDone = FALSE;
         }
         InterlockedExchange64(&b->Shared->WritePos, 0);
         InterlockedExchange64(&b->Shared->ReadPos, 0);
@@ -1789,15 +1797,24 @@ VdIpcCopy(
         const ULONGLONG ringSize64 = VdIpcValidRingSize(b);
         if (ringSize64 == 0)
         {
+            b->LastReadCopied = FALSE;
             return;                      // no trustworthy ring size -> no copy
         }
 
-        const ULONGLONG wp = b->Ring->WritePosition();
+        // build 57 (OPT-1): one spinlock acquisition both reads the current
+        // write position and copies the available ring range into Scratch.
+        // Previously this path took the ring lock twice (WritePosition +
+        // ReadRange) and the pre-scan below took it a third time.
+        ULONG bytes = 0;
+        const ULONGLONG wp = b->Ring->ReadAvailable(
+            b->LastRingPos, frameAlign, VD_IPC_MAX_COPY, ringSize64,
+            b->Scratch, &bytes);
 
         // D1-13: absolute counters are unsigned -- "<= 0" was always false.
         const ULONGLONG newBytes = (wp > b->LastRingPos) ? (wp - b->LastRingPos) : 0;
         if (newBytes == 0)
         {
+            b->LastReadCopied = FALSE;
             return;
         }
 
@@ -1807,34 +1824,27 @@ VdIpcCopy(
         if (newBytes > ringSize64)
         {
             b->LastRingPos = wp;
+            b->LastReadCopied = FALSE;
             return;
         }
 
-        ULONG bytes = (ULONG)min(newBytes, (ULONGLONG)VD_IPC_MAX_COPY);
-        bytes -= (bytes % frameAlign);   // whole frames only
         if (bytes == 0)
         {
+            b->LastReadCopied = FALSE;
             return;
         }
-
-        // build 32: absolute ring counter, never wrapped (see the note above).
-        const ULONGLONG ringFrom = b->LastRingPos;
 
         // Mirror offsets are modulo ringSize in the shared header, so the 64-bit
         // clamp is applied first and the mask second.
-        const ULONGLONG mirrorOff =
-            VdIpcClampOffset64((ULONGLONG)VdIpcPos64(&b->Shared->WritePos), ringSize64);
-        const ULONGLONG firstPart = ringSize64 - mirrorOff;   // safe: mirrorOff < ringSize64
-
-        const ULONGLONG ringTo = ringFrom + (ULONGLONG)bytes;
-
-        // --- under the ring lock: ring -> scratch only ---
-        b->Ring->ReadRange(b->Scratch, ringFrom, ringTo);
+        const ULONG mirrorOff = (ULONG)VdIpcClampOffset64(
+            (ULONGLONG)VdIpcPos64(&b->Shared->WritePos), ringSize64);
+        const ULONG firstPart = (ULONG)(ringSize64 - (ULONGLONG)mirrorOff);
 
         // --- outside the ring lock ---
-        b->LastRingPos = ringTo;
+        b->LastRingPos += (ULONGLONG)bytes;
+        b->LastReadCopied = TRUE;
 
-        const ULONG first = (ULONG)min((ULONGLONG)bytes, firstPart);
+        const ULONG first = min(bytes, firstPart);
         RtlCopyMemory(b->Mirror + mirrorOff, b->Scratch, first);
         if (first < bytes)
         {
@@ -1864,15 +1874,26 @@ VdIpcCopy(
         // stream enters KSSTATE_RUN.
         if (!micCaptureActive)
         {
+            // build 57 (OPT-1): reset the kernel Mic ring at most ONCE per
+            // inactive episode.  VST-TO-WDM keeps advancing the mirror while
+            // nobody records, so wpNow != rpNow is true on every cycle; the
+            // old code re-took the ring spinlock and called Reset() ~200x/s
+            // even though the ring was already empty.
+            if (!b->MicIdleResetDone)
+            {
+                b->Ring->Reset();
+                b->MicIdleResetDone = TRUE;
+            }
             const LONGLONG wpNow = VdIpcPos64(&b->Shared->WritePos);
             const LONGLONG rpNow = VdIpcPos64(&b->Shared->ReadPos);
             if (wpNow != rpNow)
             {
                 InterlockedExchange64(&b->Shared->ReadPos, wpNow);
-                b->Ring->Reset();
             }
+            b->LastReadCopied = FALSE;
             return;
         }
+        b->MicIdleResetDone = FALSE;
 
         const ULONGLONG rp = (ULONGLONG)VdIpcPos64(&b->Shared->ReadPos);
         const ULONGLONG wp = (ULONGLONG)VdIpcPos64(&b->Shared->WritePos);
@@ -2047,10 +2068,17 @@ VdIpcThreadProc(
                 anyTraffic = TRUE;
                 break;
             }
-            if (dir == VD_IPC_DIR_READ && b->Ring != NULL && b->Ring->WritePosition() != b->LastRingPos)
+            if (dir == VD_IPC_DIR_READ)
             {
-                anyTraffic = TRUE;
-                break;
+                // build 57 (OPT-1): VdIpcCopy records whether the last cycle
+                // actually copied ring data.  Using that hint avoids a ring
+                // spinlock in this pre-scan; ongoing audio still keeps the
+                // 2 ms cadence because idleMs is reset whenever a copy lands.
+                if (b->LastReadCopied)
+                {
+                    anyTraffic = TRUE;
+                    break;
+                }
             }
             if (dir == VD_IPC_DIR_WRITE && VdIpcPos64(&b->Shared->WritePos) != VdIpcPos64(&b->Shared->ReadPos))
             {
@@ -3801,7 +3829,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build56", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build57", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {

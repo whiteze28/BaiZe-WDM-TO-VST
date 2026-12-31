@@ -39,6 +39,41 @@ struct ChannelCols
         return c;
     }
 };
+
+// build 57 (OPT-6): only fields that actually affect painted pixels take part
+// in the change test; IPC cursor positions and raw registry strings change
+// without any visible difference and must not trigger repaints.
+bool channelPaintStateEqual(const ChannelStatus& a, const ChannelStatus& b)
+{
+    return a.cableIndex == b.cableIndex &&
+           a.isCapture == b.isCapture &&
+           a.present == b.present &&
+           a.enabled == b.enabled &&
+           a.stateLabel == b.stateLabel &&
+           a.bridgeName == b.bridgeName &&
+           a.sampleRate == b.sampleRate &&
+           a.bitsPerSample == b.bitsPerSample &&
+           a.ipcMapped == b.ipcMapped &&
+           a.ipcActive == b.ipcActive &&
+           a.ipcStreaming == b.ipcStreaming &&
+           a.ipcSampleRate == b.ipcSampleRate;
+}
+
+bool driverPaintStateEqual(const DriverOverview& a, const DriverOverview& b)
+{
+    return a.deviceInstalled == b.deviceInstalled &&
+           a.deviceHealthy == b.deviceHealthy &&
+           a.problemCode == b.problemCode &&
+           a.pnpStatusText == b.pnpStatusText &&
+           a.pnpInstanceId == b.pnpInstanceId &&
+           a.driverBuild == b.driverBuild &&
+           a.ipcLayout == b.ipcLayout &&
+           a.sysFileVersion == b.sysFileVersion &&
+           a.infDriverVer == b.infDriverVer &&
+           a.wdmToVstVersion == b.wdmToVstVersion &&
+           a.vstToWdmVersion == b.vstToWdmVersion &&
+           a.controlVersion == b.controlVersion;
+}
 } // namespace
 
 //==============================================================================
@@ -67,14 +102,23 @@ ChannelRowWidget::ChannelRowWidget(int index, std::function<void(int)> onApplySi
 
 void ChannelRowWidget::updateFromStatus(const ChannelStatus& st, bool syncEditorText)
 {
+    const bool paintChanged = !channelPaintStateEqual(mStatus, st);
     mStatus = st;
     if (!mInitializedEditor || syncEditorText)
     {
         const juce::String text = st.displayName.isNotEmpty() ? st.displayName : st.defaultName;
-        mNameEditor.setText(text, juce::dontSendNotification);
+        if (mNameEditor.getText() != text)
+            mNameEditor.setText(text, juce::dontSendNotification);
         mInitializedEditor = true;
     }
-    repaint();
+    if (paintChanged)
+        repaint();
+}
+
+void ChannelRowWidget::setBusy(bool busy)
+{
+    mApplyBtn.setEnabled(!busy);
+    mNameEditor.setEnabled(!busy);
 }
 
 juce::String ChannelRowWidget::getEditedName() const
@@ -184,6 +228,7 @@ void ChannelRowWidget::resized()
 MainComponent::MainComponent()
     : mElevateBtn(""),
       mSoundPanelBtn(BzUi::C("\xe5\xa3\xb0\xe9\x9f\xb3\xe9\x9d\xa2\xe6\x9d\xbf")), // "声音面板"
+      mRefreshBtn(BzUi::C("\xe5\x88\xb7\xe6\x96\xb0")), // "刷新"
       mFormatBtn("24b/48k"),
       mFormat32Btn("32b/48k"),
       mDiagBtn(BzUi::C("\xe5\xaf\xbc\xe5\x87\xba\xe8\xaf\x8a\xe6\x96\xad")), // "导出诊断"
@@ -201,11 +246,13 @@ MainComponent::MainComponent()
     // Header actions
     mElevateBtn.onClick    = [this] { handleElevate(); };
     mSoundPanelBtn.onClick = [this] { mBackend.openSoundControlPanel(); };
+    mRefreshBtn.onClick    = [this] { handleManualRefresh(); };
     mFormatBtn.onClick     = [this] { handleSetDefaultFormat(24); };
     mFormat32Btn.onClick   = [this] { handleSetDefaultFormat(32); };
     mDiagBtn.onClick       = [this] { handleExportDiag(); };
     addAndMakeVisible(mElevateBtn);
     addAndMakeVisible(mSoundPanelBtn);
+    addAndMakeVisible(mRefreshBtn);
     addAndMakeVisible(mFormatBtn);
     addAndMakeVisible(mFormat32Btn);
     addAndMakeVisible(mDiagBtn);
@@ -334,10 +381,11 @@ void MainComponent::timerCallback()
     if (++mProbeTick >= 20)
     {
         mProbeTick = 0;
-        const bool doFull = (++mFullProbeDiv >= 10);
-        if (doFull)
-            mFullProbeDiv = 0;
-        refreshNow(false, doFull);
+        // build 57 (OPT-6): one light probe per second (registry IpcStatus +
+        // mapped IPC rings only).  File versions, PnP topology and endpoint
+        // properties are cached and refreshed only on startup, manual refresh,
+        // an action, or a real endpoint arrival/removal notification.
+        refreshNow(false, false);
     }
 }
 
@@ -356,28 +404,46 @@ void MainComponent::refreshNow(bool syncNameEditors, bool fullRefresh)
 
 void MainComponent::applySnapshot(SystemSnapshot snap, bool syncNameEditors)
 {
+    const bool firstLoad = mFirstLoad;
+    const bool oldElevated = mSnapshot.driver.elevated;
+    const bool driverChanged = !driverPaintStateEqual(mSnapshot.driver, snap.driver);
+    const bool countsChanged =
+        mSnapshot.activeEndpoints != snap.activeEndpoints ||
+        mSnapshot.streamingCount != snap.streamingCount;
+
     mSnapshot = std::move(snap);
 
     const bool elev = mSnapshot.driver.elevated;
-    mElevateBtn.setButtonText(
-        elev ? BzUi::C("\xe7\xae\xa1\xe7\x90\x86\xe5\x91\x98\xe5\xb0\xb1\xe7\xbb\xaa") // "管理员就绪"
-             : BzUi::C("\xe7\x82\xb9\xe5\x87\xbb\xe6\x8f\x90\xe6\x9d\x83"));        // "点击提权"
-    mElevateBtn.setEnabled(!elev);
-    mElevateBtn.setColour(juce::TextButton::buttonColourId,
-                          elev ? BzUi::colModBg : BzUi::colInk);
-    mElevateBtn.setColour(juce::TextButton::textColourOffId,
-                          elev ? juce::Colour(0xFF179C62) : BzUi::colOledAmber);
+    if (firstLoad || oldElevated != elev)
+    {
+        mElevateBtn.setButtonText(
+            elev ? BzUi::C("\xe7\xae\xa1\xe7\x90\x86\xe5\x91\x98\xe5\xb0\xb1\xe7\xbb\xaa") // "管理员就绪"
+                 : BzUi::C("\xe7\x82\xb9\xe5\x87\xbb\xe6\x8f\x90\xe6\x9d\x83"));        // "点击提权"
+        mElevateBtn.setColour(juce::TextButton::buttonColourId,
+                              elev ? BzUi::colModBg : BzUi::colInk);
+        mElevateBtn.setColour(juce::TextButton::textColourOffId,
+                              elev ? juce::Colour(0xFF179C62) : BzUi::colOledAmber);
+    }
+    const bool enableElevate = !elev && !mActionBusy.load(std::memory_order_acquire);
+    if (mElevateBtn.isEnabled() != enableElevate)
+        mElevateBtn.setEnabled(enableElevate);
 
     for (int i = 0; i < 8; ++i)
-        mRows[(size_t)i]->updateFromStatus(mSnapshot.channels[(size_t)i], syncNameEditors || mFirstLoad);
+    {
+        // updateFromStatus repaints its own row only when displayed fields
+        // changed; this loop itself no longer forces eight repaints per second.
+        mRows[(size_t)i]->updateFromStatus(mSnapshot.channels[(size_t)i],
+                                            syncNameEditors || firstLoad);
+    }
 
-    if (mFirstLoad)
+    if (firstLoad)
     {
         mStatusFooter = BzUi::C("\xe5\xb7\xb2\xe5\xb0\xb1\xe7\xbb\xaa\x20\xc2\xb7\x20\xe5\x8f\xaf\xe7\x9b\xb4\xe6\x8e\xa5\xe4\xbf\xae\xe6\x94\xb9\xe7\xab\xaf\xe7\x82\xb9\xe5\x90\x8d\xe7\xa7\xb0\xe6\x88\x96\xe7\x9b\x91\xe6\x8e\xa7\xe5\xae\x9e\xe6\x97\xb6\x20\x49\x50\x43\x20\xe7\x8a\xb6\xe6\x80\x81");
         mFirstLoad = false;
     }
 
-    repaint();
+    if (firstLoad || driverChanged || countsChanged)
+        repaint();
 }
 
 void MainComponent::switchTab(int tabIndex)
@@ -420,38 +486,71 @@ void MainComponent::handleElevate()
     }
 }
 
+void MainComponent::handleManualRefresh()
+{
+    // Full refresh on explicit request; includes static file/PnP/endpoint data.
+    refreshNow(true, true);
+}
+
+void MainComponent::setActionBusy(bool busy)
+{
+    mActionBusy.store(busy, std::memory_order_release);
+    mPresetDefaultBtn.setEnabled(!busy);
+    mApplyAllNamesBtn.setEnabled(!busy);
+    mFormatBtn.setEnabled(!busy);
+    mFormat32Btn.setEnabled(!busy);
+    mElevateBtn.setEnabled(!mSnapshot.driver.elevated && !busy);
+    for (auto& r : mRows)
+        r->setBusy(busy);
+}
+
+void MainComponent::startRenameAsync(std::array<juce::String, 8> targets)
+{
+    if (mActionBusy.load(std::memory_order_acquire))
+        return;
+
+    setActionBusy(true);
+    mStatusIsError = false;
+    mStatusFooter = BzUi::C("\xe6\xad\xa3\xe5\x9c\xa8\xe5\xba\x94\xe7\x94\xa8\xe7\xab\xaf\xe7\x82\xb9\xe5\x90\x8d\xe7\xa7\xb0\x2e\x2e\x2e"); // applying endpoint names
+    repaint();
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    std::thread([safe, targets = std::move(targets)]() {
+        // A local backend keeps the worker independent from the component's
+        // lifetime (closing the window cannot destroy an in-flight COM call).
+        BaiZeBackend backend;
+        const ActionResult r = backend.renameEndpoints(targets);
+        juce::MessageManager::callAsync([safe, r]() {
+            if (!safe)
+                return;
+            safe->setActionBusy(false);
+            safe->mStatusIsError = !r.ok;
+            safe->mStatusFooter = r.message;
+            safe->repaint();
+            if (r.ok)
+                safe->refreshNow(true, true);
+        });
+    }).detach();
+}
+
 void MainComponent::handleApplyAllNames()
 {
+    if (mActionBusy.load(std::memory_order_acquire))
+        return;
     std::array<juce::String, 8> targets;
     for (int i = 0; i < 8; ++i)
         targets[(size_t)i] = mRows[(size_t)i]->getEditedName();
-
-    const ActionResult r = mBackend.renameEndpoints(targets);
-    mStatusIsError = !r.ok;
-    mStatusFooter = r.message;
-    if (r.ok)
-    {
-        refreshNow(true);
-    }
-    else
-    {
-        repaint();
-    }
+    startRenameAsync(std::move(targets));
 }
 
 void MainComponent::handleApplySingleName(int index)
 {
+    if (mActionBusy.load(std::memory_order_acquire))
+        return;
     std::array<juce::String, 8> targets;
     for (int i = 0; i < 8; ++i)
         targets[(size_t)i] = (i == index) ? mRows[(size_t)i]->getEditedName() : juce::String();
-
-    const ActionResult r = mBackend.renameEndpoints(targets);
-    mStatusIsError = !r.ok;
-    mStatusFooter = r.message;
-    if (r.ok)
-        refreshNow(true);
-    else
-        repaint();
+    startRenameAsync(std::move(targets));
 }
 
 void MainComponent::handleResetDefaultNames()
@@ -466,10 +565,28 @@ void MainComponent::handleResetDefaultNames()
 
 void MainComponent::handleSetDefaultFormat(int bitsPerSample)
 {
-    const ActionResult r = mBackend.setAllDefaultFormat(48000, bitsPerSample);
-    mStatusIsError = !r.ok;
-    mStatusFooter = r.message;
-    refreshNow(false);
+    if (mActionBusy.load(std::memory_order_acquire))
+        return;
+
+    setActionBusy(true);
+    mStatusIsError = false;
+    mStatusFooter = BzUi::C("\xe6\xad\xa3\xe5\x9c\xa8\xe8\xae\xbe\xe7\xbd\xae\xe9\xbb\x98\xe8\xae\xa4\xe6\xa0\xbc\xe5\xbc\x8f\x2e\x2e\x2e"); // setting default format
+    repaint();
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    std::thread([safe, bitsPerSample]() {
+        BaiZeBackend backend;
+        const ActionResult r = backend.setAllDefaultFormat(48000, bitsPerSample);
+        juce::MessageManager::callAsync([safe, r]() {
+            if (!safe)
+                return;
+            safe->setActionBusy(false);
+            safe->mStatusIsError = !r.ok;
+            safe->mStatusFooter = r.message;
+            safe->repaint();
+            safe->refreshNow(false, true);
+        });
+    }).detach();
 }
 
 void MainComponent::handleExportDiag()
@@ -812,6 +929,7 @@ void MainComponent::resized()
     };
     placeHdrBtn(mDiagBtn, 86);
     placeHdrBtn(mSoundPanelBtn, 86);
+    placeHdrBtn(mRefreshBtn, 62);
     placeHdrBtn(mElevateBtn, 106);
 
     // Navigation tabs (left) + quick global bit-depth presets (right)

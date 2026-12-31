@@ -19,6 +19,7 @@
 #include <cfgmgr32.h>
 #include <shellapi.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <string>
@@ -468,9 +469,62 @@ juce::File getConfigFile()
     return appData.getChildFile("BaiZeAudio").getChildFile("control_config.json");
 }
 
+// build 57 (OPT-6): GUID_DEVINTERFACE_AUDIO_RENDER / CAPTURE (same values as
+// mmdeviceapi.h).  Local constants keep the control executable free of any
+// extra uuid.lib symbol dependency.
+const GUID kDevInterfaceAudioRender =
+    { 0xe6327cad, 0xdcec, 0x4949, { 0xae, 0x8a, 0x99, 0x1e, 0x97, 0x6a, 0x79, 0xd2 } };
+const GUID kDevInterfaceAudioCapture =
+    { 0x2eef81be, 0x33fa, 0x4800, { 0x96, 0x70, 0x1c, 0xd4, 0x74, 0x97, 0x2c, 0x3f } };
+
+DWORD CALLBACK baizeDeviceNotifyCallback(
+    HCMNOTIFICATION,
+    PVOID context,
+    CM_NOTIFY_ACTION action,
+    PCM_NOTIFY_EVENT_DATA,
+    DWORD)
+{
+    if (context != nullptr &&
+        (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL ||
+         action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL))
+    {
+        static_cast<BaiZeBackend*>(context)->markDevicesDirty();
+    }
+    return ERROR_SUCCESS;
+}
+
 } // namespace
 
 BaiZeBackend::BaiZeBackend() = default;
+
+BaiZeBackend::~BaiZeBackend()
+{
+    if (mNotifyRender != nullptr)
+        CM_Unregister_Notification(static_cast<HCMNOTIFICATION>(mNotifyRender));
+    if (mNotifyCapture != nullptr)
+        CM_Unregister_Notification(static_cast<HCMNOTIFICATION>(mNotifyCapture));
+}
+
+void BaiZeBackend::ensureDeviceNotifications()
+{
+    if (mNotifyInitialised)
+        return;
+    mNotifyInitialised = true;
+
+    auto reg = [this](const GUID& guid, void*& outHandle)
+    {
+        CM_NOTIFY_FILTER filter {};
+        filter.cbSize = sizeof(filter);
+        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        filter.u.DeviceInterface.ClassGuid = guid;
+        HCMNOTIFICATION handle = nullptr;
+        if (CM_Register_Notification(&filter, this, &baizeDeviceNotifyCallback,
+                                     &handle) == CR_SUCCESS)
+            outHandle = handle;
+    };
+    reg(kDevInterfaceAudioRender, mNotifyRender);
+    reg(kDevInterfaceAudioCapture, mNotifyCapture);
+}
 
 std::array<juce::String, 8> BaiZeBackend::defaultNames()
 {
@@ -484,8 +538,14 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
 {
     SystemSnapshot snap;
 
+    ensureDeviceNotifications();
+
     const auto defs = defaultNames();
-    const bool doFull = (fullRefresh || !mHasCachedStatic);
+    // build 57 (OPT-6): static file/PnP/topology data is refreshed only on
+    // startup, an explicit refresh, an action, or a real endpoint arrival /
+    // removal notification -- not on the old 10-second timer.
+    const bool deviceChanged = mDevicesDirty.exchange(false, std::memory_order_acq_rel);
+    const bool doFull = (fullRefresh || !mHasCachedStatic || deviceChanged);
 
     if (!doFull)
     {
@@ -546,6 +606,28 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
             const int end = s.indexOfChar(lPos, ' ');
             snap.driver.ipcLayout = (end > lPos) ? s.substring(lPos + 10, end)
                                                  : s.substring(lPos + 10);
+        }
+    }
+
+    // build 57 (OPT-6): the driver's IpcStatus carries a mapped=0x........
+    // bitmask.  Skip OpenFileMapping/MapViewOfFile attempts for slots with no
+    // mapped IPC bridge (idle control used to do up to 24 failed lookups/s).
+    // If the field is absent (older driver / registry read failure) fall back
+    // to probing every slot like before.
+    uint32_t mappedMask = 0;
+    bool mappedMaskValid = false;
+    {
+        const size_t mPos = ipcStatus.find(L"mapped=0x");
+        if (mPos != std::wstring::npos)
+        {
+            const wchar_t* begin = ipcStatus.c_str() + mPos + 9;
+            wchar_t* endPtr = nullptr;
+            const unsigned long value = wcstoul(begin, &endPtr, 16);
+            if (endPtr != nullptr && endPtr != begin)
+            {
+                mappedMask = (uint32_t)value;
+                mappedMaskValid = true;
+            }
         }
     }
 
@@ -684,7 +766,8 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
 
     for (int i = 0; i < 8; ++i)
     {
-        probeIpcRing(i, snap.channels[(size_t)i], mLastWritePos[(size_t)i]);
+        if (!mappedMaskValid || (mappedMask & (1u << i)) != 0)
+            probeIpcRing(i, snap.channels[(size_t)i], mLastWritePos[(size_t)i]);
         if (snap.channels[(size_t)i].ipcStreaming)
             ++snap.streamingCount;
     }
