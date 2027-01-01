@@ -33,19 +33,18 @@
 ## 系统架构
 
 ```text
-  ┌─────────────────────────── 通道组 N (N = 1..4) ───────────────────────────┐
-  │                                                                           │
-  │  系统/播放器 ──▶ [BaiZe Play N] (WaveRT 渲染)                              │
-  │                       │                                                   │
-  │                       ▼ (IPC Thread / NonPaged Ring)                      │
-  │               Local\BaiZeRingN  ──▶ [WDM-TO-VST.vst3] ──▶ DAW 输入轨      │
-  │               (或 WASAPI Loopback)                                        │
-  │                                                                           │
-  │  直播/会议软件 ◀── [BaiZe Mic N] (WaveRT 采集)                             │
-  │                       ▲                                                   │
-  │                       │ (IPC Thread / NonPaged Ring)                      │
-  │               Local\BaiZeMicN   ◀── [VST-TO-WDM.vst3] ◀── DAW 主输出/总线 │
-  └───────────────────────────────────────────────────────────────────────────┘
+通道组 N (N = 1..4)
+
+  系统/播放器 ──▶ [BaiZe Play N] (WaveRT 渲染)
+        │
+        ▼ (IPC Thread / NonPaged Ring)
+  Local\BaiZeRingN ──▶ [WDM-TO-VST.vst3] ──▶ DAW 输入轨
+  (或 WASAPI Loopback；共享内存不可用时自动回退)
+
+  直播/会议软件 ◀── [BaiZe Mic N] (WaveRT 采集)
+        ▲
+        │ (IPC Thread / NonPaged Ring)
+  Local\BaiZeMicN ◀── [VST-TO-WDM.vst3] ◀── DAW 主输出/总线
 ```
 
 - 默认组数：**4 组独立虚拟通道**（`BaiZe Play 1~4` 与 `BaiZe Mic 1~4`），每组均可单独在系统声音面板或控制台中切换格式与增益策略。
