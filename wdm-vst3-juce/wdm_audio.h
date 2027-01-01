@@ -378,7 +378,7 @@ protected:
     LONG64         mIpcReadPos;   // plugin's read cursor into the mirror
     int            mIpcCable;     // cable number 1..4
     bool           mIpcWriterBusy = false; // last open() failed on Local\BaiZeMicWriter_N
-    int            mIpcJitterMs;  // read-ahead jitter buffer in ms (starts at 15)
+    int            mIpcJitterMs;  // read-ahead jitter buffer in ms (starts at 20)
     // H4: the size WE mapped/probed, compared against the header's RingSize and
     // used as the hard upper bound for every mirror access.
     size_t         mIpcMappedBytes = 0;

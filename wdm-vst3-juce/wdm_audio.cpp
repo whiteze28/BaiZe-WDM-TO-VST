@@ -613,9 +613,11 @@ inline unsigned sanitizeOut(float** out, int frameCount, int chans)
 // 25 ms still produced a +47 underrun burst on the way down.  15 = one 10 ms
 // block + 5 ms slack; the adaptive loop climbs back to 60 ms by itself when
 // that is not enough, so the floor is a starting guess, not a promise.
-constexpr int kJitterMinMs    = 15;
+constexpr int kJitterMinMs    = 20;
 constexpr int kJitterMaxMs    = 60;
 constexpr int kJitterStepMs   = 5;
+constexpr int kMicPrebufferChunks = 3;   // 15 ms (3 x 5 ms) cushion for kernel Mic ring
+constexpr int kRenderBacklogMs    = 80;  // allow up to 80 ms jitter before trimming render ring
 constexpr int kRenderChunkMs  = 5;    // 5 ms chunking in IPC threads (200 Hz)
 }   // namespace
 
@@ -3330,7 +3332,7 @@ void WdmCapture::captureThread()
                         const float a = convBuf[i] < 0.0f ? -convBuf[i] : convBuf[i];
                         if (a > peak) peak = a;
                     }
-                    if (peak < 0.005f || (now - trimArmedTick >= 500))
+                    if (peak < 0.005f || (now - trimArmedTick >= 3000))
                     {
                         const LONG64 availNow = wp - mIpcReadPos;
                         const LONG64 maxSafe = (availNow > static_cast<LONG64>(jitterBytes + chunkBytes))
@@ -4032,6 +4034,7 @@ void WdmRender::renderThread()
         ULONGLONG lastLogTick        = GetTickCount64();
         ULONGLONG lastActiveTick     = lastLogTick;
         bool      pendingResetAck    = false;
+        bool      needPrebuffer      = true;
 
         auto idlePollSleep = [&](ULONGLONG nowTicks)
         {
@@ -4065,6 +4068,7 @@ void WdmRender::renderThread()
                 recompute(fmt);
                 if (rateOrChansChanged)
                     mRing.discard(mRing.used());
+                needPrebuffer = true;
                 // build 55 (P2-1): do not time out after 40 ms and write while the
                 // driver is still resetting the pair; wait for the ack before any
                 // mirror write.
@@ -4093,20 +4097,21 @@ void WdmRender::renderThread()
                 continue;
             }
 
-            // P1-4/build 55: drop stale backlog once the ring holds more than
-            // ~40 ms (or two chunks, whichever is larger) so latency self-heals
-            // instead of waiting for the old 341 ms half-capacity threshold.
+            // 1.2.40: allow up to 80 ms (kRenderBacklogMs) before trimming, and
+            // trim back to 30 ms (6 chunks) instead of 10 ms so normal DAW/OS
+            // scheduling jitter never triggers resyncs or drains m_MicRing dry.
             const size_t chunkFloatBytes = static_cast<size_t>(chunkFrames) *
                                            static_cast<size_t>(fmt.channels) * 4;
-            const size_t fortyMsBytes =
-                static_cast<size_t>(fmt.sampleRate / 1000) * 40u *
+            const size_t maxBacklogBytes =
+                static_cast<size_t>(fmt.sampleRate / 1000) *
+                static_cast<size_t>(kRenderBacklogMs) *
                 static_cast<size_t>(fmt.channels) * 4u;
-            const size_t backlogTarget = vdMax(chunkFloatBytes * 2, fortyMsBytes);
+            const size_t backlogTarget = vdMax(chunkFloatBytes * 6, maxBacklogBytes);
             const size_t backlogLimit  = vdMin(mRing.capacity() / 2, backlogTarget);
             const size_t usedBytes = mRing.used();
             if (usedBytes > backlogLimit)
             {
-                size_t drop = usedBytes - chunkFloatBytes * 2;
+                size_t drop = usedBytes - chunkFloatBytes * 6;
                 const size_t frameFloatBytes = static_cast<size_t>(fmt.channels) * 4;
                 drop -= (drop % frameFloatBytes);
                 if (drop > 0)
@@ -4116,12 +4121,19 @@ void WdmRender::renderThread()
                 }
             }
 
-            // Wait for a full chunk from the DAW (writeFrames) before writing.
-            if (mRing.used() < chunkFloatBytes)
+            // Wait for a full chunk (or initial 15 ms prebuffer cushion after
+            // start/reset/idle) from the DAW before writing to the mirror.
+            if (now - lastActiveTick >= 200)
+                needPrebuffer = true;
+            const size_t minReadyBytes = needPrebuffer
+                ? (chunkFloatBytes * static_cast<size_t>(kMicPrebufferChunks))
+                : chunkFloatBytes;
+            if (mRing.used() < minReadyBytes)
             {
                 idlePollSleep(now);
                 continue;
             }
+            needPrebuffer = false;
             timerRes.enter();   // DAW audio resumed: restore 1 ms granularity
             lastActiveTick = now;
 
