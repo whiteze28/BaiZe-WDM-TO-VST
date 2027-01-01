@@ -372,14 +372,54 @@ if ($devcon -and (Test-Path $devcon)) {
     Warn '未在 WDK 目录找到 devcon.exe，如需离线手工安装请从 WDK Tools\x64 复制 devcon.exe'
 }
 
+# 同步测试证书与可选工具产物（仅在产物存在时复制，不因本轮未构建而失败）
+$certSrc = Join-Path $ROOT 'driver-package\WDKTestCert.cer'
+if (Test-Path $certSrc) {
+    foreach ($dst in @('手动安装\01_驱动\WDKTestCert.cer', 'driver-wdm\driver\WDKTestCert.cer')) {
+        $p = Join-Path $ROOT $dst
+        if (Test-Path (Split-Path $p -Parent)) {
+            Copy-Item $certSrc $p -Force
+        }
+    }
+    OK '已同步 WDKTestCert.cer'
+}
+$renamerOut = Join-Path $ROOT 'endpoint-renamer\build\Release\BaiZeEndpointRenamer.exe'
+if (Test-Path $renamerOut) {
+    foreach ($dstDir in @('driver-package', 'driver-wdm\renamer', '手动安装\03_端点改名')) {
+        $p = Join-Path $ROOT $dstDir
+        if (Test-Path $p) { Copy-Item $renamerOut (Join-Path $p 'BaiZeEndpointRenamer.exe') -Force }
+    }
+    OK '已同步 BaiZeEndpointRenamer.exe'
+}
+$ctrlOut = Join-Path $ROOT 'baize-control\build\BaiZeControl_artefacts\Release\BaiZeControl.exe'
+if (-not (Test-Path $ctrlOut)) {
+    $ctrlAlt = Join-Path $ROOT 'baize-control\build\Release\BaiZeControl.exe'
+    if (Test-Path $ctrlAlt) { $ctrlOut = $ctrlAlt }
+}
+if (Test-Path $ctrlOut) {
+    $ctrlDst = Join-Path $ROOT '手动安装\BaiZeControl.exe'
+    Copy-Item $ctrlOut $ctrlDst -Force
+    OK '已同步 BaiZeControl.exe'
+}
+$cabScript = Join-Path $ROOT 'driver-wdm\make_attestation_cab.ps1'
+if (Test-Path $cabScript) {
+    try {
+        & $cabScript -SkipInfVerif 2>&1 | Select-String -Pattern '\[OK\]|\[失败\]|cab =' | ForEach-Object { Info ([string]$_) }
+        if ($LASTEXITCODE -eq 0) { OK '已重建 attestation CAB' } else { Warn ('attestation CAB 重建返回 ' + $LASTEXITCODE) }
+    } catch { Warn ('attestation CAB 重建失败: ' + $_.Exception.Message) }
+}
+
 if ($WithInstaller) {
     Step '附加 · 重编客户安装器 (Inno Setup)'
     $iscc = Find-InnoSetup
     if ($iscc -and (Test-Path $iscc)) {
         Push-Location (Join-Path $ROOT 'driver-wdm')
-        & $iscc setup.iss 2>&1 | Select-String -Pattern 'Successful|Error|错误' | ForEach-Object { Info ([string]$_) }
-        $rc = $LASTEXITCODE
-        Pop-Location
+        try {
+            & $iscc setup.iss 2>&1 | Select-String -Pattern 'Successful|Error|错误' | ForEach-Object { Info ([string]$_) }
+            $rc = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
         if ($rc -eq 0) { OK '安装器已重编' } else { Bad ("ISCC 退出码 {0}" -f $rc); exit 1 }
     } else {
         Warn '找不到 Inno Setup (ISCC.exe)；可设置环境变量 INNO_ISCC 指向 ISCC.exe'
