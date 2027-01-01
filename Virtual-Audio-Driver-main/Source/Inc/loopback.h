@@ -151,6 +151,24 @@ typedef struct _VD_SHARED_RING
 #define VD_IPC_DIR_MASK           0x3UL  // direction = Flags & VD_IPC_DIR_MASK
 #define VD_IPC_FLAG_RESET_REQUEST 0x80000000UL  // bit 31: 'please reset the pair'
 
+// build 58 (adaptive Mic anti-jitter): bits 8..11 of Flags advertise the
+// driver's current Mic capture cushion in 10 ms units (3..6 = 30..60 ms) so
+// VST-TO-WDM can show the real adaptive latency.  Direction bits and bit 31
+// are untouched by the CAS updates; old plugins mask Flags with DIR_MASK and
+// ignore these bits, and old drivers leave them 0 so new plugins fall back.
+#define VD_IPC_FLAG_CUSHION_SHIFT 8
+#define VD_IPC_FLAG_CUSHION_MASK  (0xFUL << VD_IPC_FLAG_CUSHION_SHIFT)
+
+// build 58: Mic capture jitter cushion.  The kernel Mic ring is prefilled to
+// this watermark before a capture stream consumes audio, then adaptively
+// deepened in 10 ms steps on real underruns (no growth while the producer is
+// deliberately idle) up to the maximum.  This absorbs the observed 10-50 ms
+// IPC-thread wake jitter instead of letting the capture DPC zero-fill holes.
+#define LOOPBACK_MIC_CUSHION_MIN_MS       30UL
+#define LOOPBACK_MIC_CUSHION_MAX_MS       60UL
+#define LOOPBACK_MIC_CUSHION_STEP_MS      10UL
+#define LOOPBACK_MIC_PRODUCER_ACTIVE_HNS  2000000ULL  // 200 ms in 100 ns units
+
 // D1-10 (2026-10-02): VdCreateNamedRingSection() was REMOVED.  It created eight
 // \BaseNamedObjects\...  sections with an "Everyone: SECTION_MAP_READ |
 // SECTION_MAP_WRITE" DACL on every boot, i.e. the exact opposite of the
@@ -171,7 +189,11 @@ public:
           m_ulOverflowEvents(0),
           m_ullOverflowDropBytes(0),
           m_ulUnderrunEvents(0),
-          m_ullUnderrunZeroBytes(0)
+          m_ullUnderrunZeroBytes(0),
+          m_ulCushionMs(LOOPBACK_MIC_CUSHION_MIN_MS),
+          m_bPrefilling(TRUE),
+          m_ullLastWriteTime(0),
+          m_ulCushionGrowEvents(0)
     {
         KeInitializeSpinLock(&m_SpinLock);
     }
@@ -229,6 +251,10 @@ public:
         m_ullOverflowDropBytes = 0;
         m_ulUnderrunEvents = 0;
         m_ullUnderrunZeroBytes = 0;
+        m_ulCushionMs = LOOPBACK_MIC_CUSHION_MIN_MS;
+        m_bPrefilling = TRUE;
+        m_ullLastWriteTime = 0;
+        m_ulCushionGrowEvents = 0;
         m_bInitialized = TRUE;
 
         return ntStatus;
@@ -285,6 +311,9 @@ public:
         KeAcquireSpinLock(&m_SpinLock, &oldIrql);
         m_ullWritePos = 0;
         m_ullReadPos  = 0;
+        // build 58: a fresh capture starts by rebuilding the adaptive cushion.
+        m_bPrefilling = TRUE;
+        m_ullLastWriteTime = 0;
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
 
@@ -355,6 +384,9 @@ public:
         }
 
         m_ullWritePos += Bytes;
+        // build 58: producer liveness for adaptive cushion growth.  Updated
+        // under the ring spinlock from PASSIVE_LEVEL (IPC bridge write).
+        m_ullLastWriteTime = KeQueryInterruptTime();
 
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
@@ -461,6 +493,122 @@ public:
         return wp;
     }
 
+    // build 58: adaptive Mic capture read.  Unlike Read() below, this keeps a
+    // target cushion in the ring: after a capture (re)start it holds incoming
+    // audio and emits silence until the watermark is reached, and after a real
+    // underrun (producer recently active) it deepens the target by 10 ms and
+    // rebuilds the cushion instead of staying permanently at zero.  Only the
+    // Mic capture path calls this; the Play ring keeps using ReadAvailable().
+    VOID ReadWithCushion(
+        _Out_writes_bytes_(Bytes) PBYTE pData,
+        _In_ ULONG Bytes,
+        _In_ ULONG SampleRate,
+        _In_ ULONG BlockAlign
+    )
+    {
+        if (Bytes == 0 || pData == NULL)
+        {
+            return;
+        }
+        if (!m_bInitialized)
+        {
+            RtlZeroMemory(pData, Bytes);
+            return;
+        }
+
+        const ULONG rate  = (SampleRate != 0) ? SampleRate : 48000;
+        const ULONG align = (BlockAlign != 0) ? BlockAlign
+                                              : ((m_ulBlockAlign != 0) ? m_ulBlockAlign : 6);
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+
+        if (m_ullReadPos > m_ullWritePos)
+        {
+            m_ullReadPos = m_ullWritePos;
+        }
+
+        const ULONGLONG bytesPerSec = (ULONGLONG)rate * (ULONGLONG)align;
+        ULONGLONG target = (bytesPerSec * (ULONGLONG)m_ulCushionMs) / 1000ULL;
+        if (target > ((ULONGLONG)m_ulBufferSize / 2ULL))
+        {
+            target = (ULONGLONG)m_ulBufferSize / 2ULL;
+        }
+
+        const ULONGLONG stored = m_ullWritePos - m_ullReadPos;
+
+        if (m_bPrefilling)
+        {
+            if (stored < target)
+            {
+                // Keep the arriving audio in the ring and let the capture
+                // consumer hear silence until the cushion is rebuilt.
+                RtlZeroMemory(pData, Bytes);
+                KeReleaseSpinLock(&m_SpinLock, oldIrql);
+                return;
+            }
+            m_bPrefilling = FALSE;
+        }
+
+        const ULONG toCopy = (ULONG)min((ULONGLONG)Bytes, stored);
+        if (toCopy > 0)
+        {
+            const ULONG offset = (ULONG)(m_ullReadPos & m_ulMask);
+            const ULONG first  = min(toCopy, m_ulBufferSize - offset);
+            RtlCopyMemory(pData, m_pBuffer + offset, first);
+            if (first < toCopy)
+            {
+                RtlCopyMemory(pData + first, m_pBuffer, toCopy - first);
+            }
+            m_ullReadPos += toCopy;
+        }
+
+        if (toCopy < Bytes)
+        {
+            RtlZeroMemory(pData + toCopy, Bytes - toCopy);
+            m_ullUnderrunZeroBytes += (ULONGLONG)(Bytes - toCopy);
+            if (m_ulUnderrunEvents != MAXULONG)
+            {
+                m_ulUnderrunEvents++;
+            }
+
+            // Deepen the cushion only if the producer was recently active.  A
+            // deliberate DAW stop/idle must not grow latency; it simply leaves
+            // the ring in prefill state so the next playback starts with a
+            // fresh cushion.  On a real underrun, refill instead of leaving the
+            // capture permanently on the edge.
+            const ULONGLONG now = KeQueryInterruptTime();
+            const BOOLEAN producerActive =
+                (m_ullLastWriteTime != 0 && now >= m_ullLastWriteTime &&
+                 (now - m_ullLastWriteTime) <= LOOPBACK_MIC_PRODUCER_ACTIVE_HNS);
+            if (producerActive && m_ulCushionMs < LOOPBACK_MIC_CUSHION_MAX_MS)
+            {
+                m_ulCushionMs += LOOPBACK_MIC_CUSHION_STEP_MS;
+                if (m_ulCushionMs > LOOPBACK_MIC_CUSHION_MAX_MS)
+                {
+                    m_ulCushionMs = LOOPBACK_MIC_CUSHION_MAX_MS;
+                }
+                if (m_ulCushionGrowEvents != MAXULONG)
+                {
+                    m_ulCushionGrowEvents++;
+                }
+            }
+            m_bPrefilling = TRUE;
+        }
+
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+    }
+
+    // Current adaptive cushion target in ms (guarded by the ring spinlock).
+    ULONG CushionTargetMs()
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+        const ULONG ms = m_ulCushionMs;
+        KeReleaseSpinLock(&m_SpinLock, oldIrql);
+        return ms;
+    }
+
     // Consumer side.  Called from the capture stream's timer DPC (DISPATCH_LEVEL).
     VOID Read(
         _Out_writes_bytes_(Bytes) PBYTE pData,
@@ -545,6 +693,11 @@ private:
     ULONGLONG      m_ullOverflowDropBytes;
     ULONG          m_ulUnderrunEvents;
     ULONGLONG      m_ullUnderrunZeroBytes;
+    // build 58 adaptive Mic jitter cushion (guarded by m_SpinLock).
+    ULONG          m_ulCushionMs;
+    BOOLEAN        m_bPrefilling;
+    ULONGLONG      m_ullLastWriteTime;      // 100 ns interrupt time of last Write
+    ULONG          m_ulCushionGrowEvents;
 };
 
 typedef CLoopbackRingBuffer *PCLoopbackRingBuffer;

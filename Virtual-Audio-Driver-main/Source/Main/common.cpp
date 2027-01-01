@@ -2000,6 +2000,39 @@ VdIpcWakeHistBucket(_In_ ULONGLONG Hns)
     return 13;
 }
 
+// build 58: advertise the Mic ring's current adaptive cushion (30..60 ms) in
+// Flags bits 8..11 for VST-TO-WDM's UI.  The CAS only touches those four bits
+// so direction/request bits written by plugins can never be lost.
+static
+VOID
+VdIpcPublishCushionBits(
+    _Inout_ VD_IPC_BRIDGE* b,
+    _In_    ULONG          CushionMs
+)
+{
+    if (b == NULL || b->Shared == NULL)
+    {
+        return;
+    }
+    const ULONG enc = (CushionMs / 10UL) & 0xFUL;
+    volatile LONG* pFlags = (volatile LONG*)&b->Shared->Flags;
+    LONG cur = *pFlags;
+    for (;;)
+    {
+        const LONG next = (LONG)(((ULONG)cur & ~VD_IPC_FLAG_CUSHION_MASK) |
+                                 (enc << VD_IPC_FLAG_CUSHION_SHIFT));
+        if (next == cur)
+        {
+            return;
+        }
+        if (InterlockedCompareExchange(pFlags, next, cur) == cur)
+        {
+            return;
+        }
+        cur = *pFlags;
+    }
+}
+
 // The bridge thread: every ~2ms, copy all bridges (4 Play rings + 4 Mic rings
 // since build 10).  Stops on m_IpcStop.
 VOID
@@ -2395,6 +2428,13 @@ VdIpcThreadProc(
                     {
                         common->m_IpcStatCopyMaxHns = copyDurHns;
                     }
+                }
+                // build 58: keep the plugin-visible Mic cushion in sync with the
+                // ring's adaptive target (only for a Mic bridge in WRITE mode).
+                if (b->Ring != NULL &&
+                    (b->Shared->Flags & VD_IPC_DIR_MASK) == VD_IPC_DIR_WRITE)
+                {
+                    VdIpcPublishCushionBits(b, b->Ring->CushionTargetMs());
                 }
             }
             common->PublishEndpointFormat(i);   // no-op unless a format changed
@@ -3829,7 +3869,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build57", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build58", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
@@ -3979,6 +4019,7 @@ CAdapterCommon::PublishIpcStatsToRegistry(void)
     };
     ULONG ovfEvents = 0, undEvents = 0;
     ULONGLONG ovfBytes = 0, undBytes = 0;
+    ULONG maxMicCushionMs = 0;
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
         ULONG oe = 0, ue = 0;
@@ -3988,6 +4029,14 @@ CAdapterCommon::PublishIpcStatsToRegistry(void)
         ovfBytes += ob;
         undEvents += ue;
         undBytes += ub;
+        if (i >= VIRTUAL_CABLE_COUNT)
+        {
+            const ULONG cms = rings[i]->CushionTargetMs();
+            if (cms > maxMicCushionMs)
+            {
+                maxMicCushionMs = cms;
+            }
+        }
     }
 
     RtlStringCchPrintfW(text, RTL_NUMBER_OF(text),
@@ -4003,9 +4052,9 @@ CAdapterCommon::PublishIpcStatsToRegistry(void)
 
     WCHAR tail[512];
     RtlStringCchPrintfW(tail, RTL_NUMBER_OF(tail),
-        L" copy=%I64u copy_avg_us=%I64u copy_max_us=%I64u ovf=%lu ovf_bytes=%I64u und=%lu und_bytes=%I64u tmr=%d,%lu,%lu",
+        L" copy=%I64u copy_avg_us=%I64u copy_max_us=%I64u ovf=%lu ovf_bytes=%I64u und=%lu und_bytes=%I64u micms=%lu tmr=%d,%lu,%lu",
         m_IpcStatCopyCount, copyAvgUs, copyMaxUs,
-        ovfEvents, ovfBytes, undEvents, undBytes,
+        ovfEvents, ovfBytes, undEvents, undBytes, maxMicCushionMs,
         (m_IpcTimer != NULL) ? 1 : 0, m_IpcTimerWakes, m_IpcTimerTimeouts);
     RtlStringCchCatW(text, RTL_NUMBER_OF(text), tail);
 

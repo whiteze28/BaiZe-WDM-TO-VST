@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.41: adaptive Mic jitter cushion handshake (driver build 58) — UI shows
+# real adaptive latency (30..60 ms) and driver prefills/rebuilds the Mic ring.
 # 1.2.40: raise Play min jitter buffer to 20 ms & add 15 ms Mic prebuffer / 80 ms render backlog limit
 #   - IPC worker threads release timeBeginPeriod(1) before their silent 8 ms
 #     poll sleep and re-acquire it as soon as audio activity resumes, instead of
@@ -104,7 +106,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.40 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.41 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)

@@ -4035,6 +4035,7 @@ void WdmRender::renderThread()
         ULONGLONG lastActiveTick     = lastLogTick;
         bool      pendingResetAck    = false;
         bool      needPrebuffer      = true;
+        ULONG     lastCushionMs      = 0;
 
         auto idlePollSleep = [&](ULONGLONG nowTicks)
         {
@@ -4057,6 +4058,27 @@ void WdmRender::renderThread()
 
             // M3: refresh from the driver's header, then use ONE local copy.
             refreshIpcFormat();
+            // build 58: the driver advertises its adaptive Mic cushion in Flags
+            // bits 8..11 (10 ms units).  Mirror it into the UI latency instead
+            // of pretending the render path is always a fixed 5 ms chunk.
+            if (mIpcShared != nullptr)
+            {
+                const ULONG enc = (mIpcShared->Flags & VD_IPC_FLAG_CUSHION_MASK) >>
+                                  VD_IPC_FLAG_CUSHION_SHIFT;
+                if (enc >= 1UL && enc <= 10UL)
+                {
+                    const int cushionMs = static_cast<int>(enc * 10UL);
+                    if (mLatencyMs.load(std::memory_order_relaxed) != cushionMs)
+                    {
+                        mLatencyMs.store(cushionMs, std::memory_order_relaxed);
+                        if (static_cast<ULONG>(cushionMs) != lastCushionMs)
+                        {
+                            lastCushionMs = static_cast<ULONG>(cushionMs);
+                            wdmLog("  IPC render: adaptive Mic cushion = %d ms", cushionMs);
+                        }
+                    }
+                }
+            }
             const WdmFormatSnapshot cur = fmtSnapshot();
             if (cur.sequence != fmt.sequence || cur.sampleRate != fmt.sampleRate ||
                 cur.channels != fmt.channels || cur.blockAlign != fmt.blockAlign)

@@ -55,6 +55,11 @@
 // VdIpcCopy(), clears bit 31, and resets WritePos/ReadPos as a PAIR.
 #define VD_IPC_FLAG_RESET_REQUEST 0x80000000UL   // bit 31: 'please reset the pair'
 
+// build 58: bits 8..11 of Flags carry the driver's adaptive Mic cushion in
+// 10 ms units (3..6 = 30..60 ms); old plugins/drivers ignore or leave 0.
+#define VD_IPC_FLAG_CUSHION_SHIFT 8
+#define VD_IPC_FLAG_CUSHION_MASK  (0xFUL << VD_IPC_FLAG_CUSHION_SHIFT)
+
 // VD_SHARED_RING::SubFormat values (build 12).
 #define VD_SUBFORMAT_PCM    0
 #define VD_SUBFORMAT_FLOAT  1     // 32-bit IEEE float

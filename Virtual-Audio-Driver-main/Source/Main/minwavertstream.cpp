@@ -1884,6 +1884,12 @@ misalignment" this fixes.
         return 0;
     }
 
+    ULONG      sampleRate = 48000;
+    if (m_pWfExt != NULL && m_pWfExt->Format.nSamplesPerSec != 0)
+    {
+        sampleRate = m_pWfExt->Format.nSamplesPerSec;
+    }
+
     ULONG consumed = 0;
     ULONG bufferOffset = (ULONG)(m_ullLinearPosition % m_ulDmaBufferSize);
     const ULONG blockAlign = (m_pWfExt != NULL && m_pWfExt->Format.nBlockAlign != 0)
@@ -1905,9 +1911,13 @@ misalignment" this fixes.
             break;
         }
 
-        // Copy the cable's ring straight into the capture DMA.  The ring's
-        // Read zero-fills on underrun, so the capture stays in real time.
-        m_pLoopbackBuffer->Read(m_pDmaBuffer + bufferOffset, run);
+        // Copy the cable's ring straight into the capture DMA.  build 58:
+        // ReadWithCushion prefills an adaptive jitter cushion (30..60 ms) and
+        // zero-fills only while the producer is genuinely behind, absorbing
+        // IPC-thread scheduling spikes instead of letting them become audible
+        // dropouts on the Mic endpoint.
+        m_pLoopbackBuffer->ReadWithCushion(m_pDmaBuffer + bufferOffset, run,
+                                           sampleRate, blockAlign);
 
         // Apply the Mic endpoint's volume/mute (build 11).  Without this the
         // KS volume node only stored a number and the slider did nothing.
