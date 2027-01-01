@@ -143,6 +143,17 @@ std::wstring readRegString(HKEY root, const wchar_t* subKey, const wchar_t* valu
                              reinterpret_cast<BYTE*>(buf.data()), &bytes) == ERROR_SUCCESS)
         {
             result.assign(buf.data());
+            // P1-3.3: expand REG_EXPAND_SZ (%SystemRoot% etc.).
+            if (type == REG_EXPAND_SZ && !result.empty())
+            {
+                const DWORD need = ExpandEnvironmentStringsW(result.c_str(), nullptr, 0);
+                if (need > 0)
+                {
+                    std::vector<wchar_t> expanded(need, L'\0');
+                    if (ExpandEnvironmentStringsW(result.c_str(), expanded.data(), need) > 0)
+                        result.assign(expanded.data());
+                }
+            }
         }
     }
     RegCloseKey(key);
@@ -642,6 +653,9 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
             L"ImagePath");
         if (!imgPath.empty())
         {
+            // P1-3.3: strip the native NT path prefix (\??\) first.
+            if (imgPath.rfind(L"\\??\\", 0) == 0)
+                imgPath = imgPath.substr(4);
             if (imgPath.rfind(L"\\SystemRoot\\", 0) == 0)
             {
                 wchar_t winDir[MAX_PATH] {};
@@ -688,6 +702,11 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
                 ComPtr<IMMDeviceCollection> col;
                 if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATEMASK_ALL, col.put())) || !col)
                     continue;
+                // P1-3.3: EnumAudioEndpoints(DEVICE_STATEMASK_ALL) also returns
+                // DEVICE_STATE_NOTPRESENT ghost endpoints; skip them once a real
+                // endpoint for that slot has been seen so ghosts cannot overwrite
+                // the live endpoint's state/name/format.
+                bool slotHasReal[8] = {};
                 UINT count = 0;
                 col->GetCount(&count);
                 for (UINT i = 0; i < count; ++i)
@@ -704,11 +723,15 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
                     if (slot < 0 || slot >= 8)
                         continue;
 
-                    auto& ch = snap.channels[(size_t)slot];
-                    ch.present = true;
-
                     DWORD st = 0;
                     dev->GetState(&st);
+                    if (st == DEVICE_STATE_NOTPRESENT && slotHasReal[slot])
+                        continue;
+                    if (st != DEVICE_STATE_NOTPRESENT)
+                        slotHasReal[slot] = true;
+
+                    auto& ch = snap.channels[(size_t)slot];
+                    ch.present = true;
                     ch.enabled = (st == DEVICE_STATE_ACTIVE);
                     if (st == DEVICE_STATE_ACTIVE)
                     {
@@ -769,6 +792,10 @@ SystemSnapshot BaiZeBackend::probeSystem(bool fullRefresh)
     {
         if (!mappedMaskValid || (mappedMask & (1u << i)) != 0)
             probeIpcRing(i, snap.channels[(size_t)i], mLastWritePos[(size_t)i]);
+        // P1-3.3: reset the streaming cursor baseline when the slot has no
+        // mapping, otherwise a reconnect compares against a stale WritePos.
+        if (!snap.channels[(size_t)i].ipcMapped)
+            mLastWritePos[(size_t)i] = 0;
         if (snap.channels[(size_t)i].ipcStreaming)
             ++snap.streamingCount;
     }
@@ -1059,6 +1086,43 @@ std::vector<TempLogItem> BaiZeBackend::listTemporaryLogs() const
     return out;
 }
 
+// P1-3.3: delete a file/directory tree without ever following a reparse
+// point (symlink/junction); a reparse point causes the delete to fail safely.
+static bool safeDeleteTreeNoReparse(const std::wstring& path)
+{
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES)
+        return true;
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        return false;
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        WIN32_FIND_DATAW fd = {};
+        HANDLE h = FindFirstFileW((path + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            bool ok = true;
+            do
+            {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                    continue;
+                if (!safeDeleteTreeNoReparse(path + L"\\" + fd.cFileName))
+                {
+                    ok = false;
+                    break;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            if (!ok)
+                return false;
+        }
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return RemoveDirectoryW(path.c_str()) != 0;
+    }
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return DeleteFileW(path.c_str()) != 0;
+}
+
 bool BaiZeBackend::deleteTemporaryLogs(const std::vector<juce::File>& files,
                                        int& outRemoved, int& outFailed) const
 {
@@ -1075,7 +1139,8 @@ bool BaiZeBackend::deleteTemporaryLogs(const std::vector<juce::File>& files,
     for (const auto& file : files)
     {
         const juce::String full = file.getFullPathName().replaceCharacter('/', '\\');
-        if (!full.toLowerCase().startsWith(prefix))
+        if (!full.toLowerCase().startsWith(prefix) ||
+            full.length() <= prefix.length())
         {
             ++outFailed;
             continue;
@@ -1086,10 +1151,8 @@ bool BaiZeBackend::deleteTemporaryLogs(const std::vector<juce::File>& files,
         {
             if (!file.exists())
                 ok = true;
-            else if (file.isDirectory())
-                ok = file.deleteRecursively();
             else
-                ok = file.deleteFile();
+                ok = safeDeleteTreeNoReparse(full.toWideCharPointer());
             if (!ok)
                 juce::Thread::sleep(40);
         }

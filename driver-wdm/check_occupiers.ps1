@@ -11,7 +11,8 @@ param(
     [string]$Mode = 'Detect',
     [switch]$IncludeVst3,
     [string]$OutFile = '',
-    [int]$IgnorePid = 0
+    [int]$IgnorePid = 0,
+    [string]$AppDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -305,6 +306,10 @@ if ($IncludeVst3 -and $commonCf) {
 }
 $pf = [Environment]::GetEnvironmentVariable('ProgramW6432')
 if (-not $pf) { $pf = [Environment]::GetFolderPath('ProgramFiles') }
+if ($AppDir) {
+    $ctrlExe = Join-Path $AppDir 'BaiZeControl.exe'
+    if (Test-Path $ctrlExe) { [void]$lockPaths.Add($ctrlExe) }
+}
 if ($pf) {
     $ctrlExe = Join-Path $pf 'BaiZe Audio\WDM Driver\BaiZeControl.exe'
     if (Test-Path $ctrlExe) { [void]$lockPaths.Add($ctrlExe) }
@@ -328,15 +333,11 @@ try {
     }
 } catch { }
 
-if ($IncludeVst3) {
-    $dawPats = @('Studio One*', 'Studio Pro*', 'Cubase*', 'Nuendo*', 'Ableton*', 'FL64*', 'FL', 'reaper*', 'obs64', 'obs32', 'Bitwig*', 'Samplitude*', 'Audition*', 'Cakewalk*', 'ProTools*', 'Reason*', 'LiveProfessor*', 'VstHost*', 'Savihost*')
-    Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        $n = $_.ProcessName
-        $dawPats | Where-Object { $n -like $_ }
-    } | ForEach-Object {
-        Add-Occupier $_.Id '音频宿主 / 直播软件'
-    }
-}
+# P0-10: do NOT kill DAW/live-host processes merely by process name.  The
+# Restart Manager probe above already lists only processes that actually hold a
+# BaiZe VST3/control binary open, and the Core Audio session probe lists only
+# processes using a BaiZe endpoint.  Killing an unrelated Studio One/OBS window
+# would lose unsaved projects.
 
 if ($Mode -eq 'Detect') {
     if ($found.Count -eq 0) {

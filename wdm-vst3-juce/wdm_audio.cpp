@@ -672,6 +672,21 @@ private:
     DWORD mThreadId = 0;
 };
 
+// R-2: do NOT spawn a worker thread from close()/teardown() -- during DAW exit
+// or plugin unload (Loader Lock held by FreeLibrary/ExitProcess) CreateThread
+// can block in DLL_THREAD_ATTACH and a synchronous wait would deadlock the host.
+// Instead the bridge's own MTA worker thread releases its local COM interfaces
+// before it exits (same process MTA); close()/teardown() only perform a direct
+// fallback release on the caller (openWorker failure paths are MTA as well).
+static void vdReleaseComNow(IUnknown* obj, bool stopAudioClient = false)
+{
+    if (obj == nullptr)
+        return;
+    if (stopAudioClient)
+        static_cast<IAudioClient*>(obj)->Stop();
+    obj->Release();
+}
+
 //------------------------------------------------------------------------------
 // 1.2.16: resolve the cable from the ENDPOINT ITSELF, not from its name.
 //
@@ -1313,7 +1328,12 @@ std::wstring findPairedCaptureForSpeaker(const std::wstring& renderName)
                     std::wstring n = endpointFriendlyName(dev);
                     if (firstCand.empty())
                         firstCand = n;
-                    if (endpointFormFactor(dev) == 4)   // Microphone
+                    // The INF intentionally registers the capture endpoints with
+                    // FormFactor=0x2 (LineLevel + KSNODETYPE_LINE_CONNECTOR for the
+                    // line/RCA icon, see CLAUDE.md v1.2.36), while a stock
+                    // microphone is 4.  Accept both as the Mic role of this cable.
+                    const int ff = endpointFormFactor(dev);
+                    if (ff == 4 || ff == 2)   // Microphone / LineLevel
                         micCand = n;
                     if (micNameCand.empty() && wcsstr(n.c_str(), L"(Mic)") != nullptr)
                         micNameCand = n;
@@ -1467,6 +1487,26 @@ size_t WdmRingBuffer::read(void* data, size_t bytes)
     if (toCopy < bytes)
         std::memset(dst + toCopy, 0, bytes - toCopy);
     return toCopy;
+}
+
+size_t WdmRingBuffer::discardUpTo(uint64_t targetWritePos)
+{
+    if (!mBuf)
+        return 0;
+    const uint64_t w = mWrite.load(std::memory_order_acquire);
+    const uint64_t r = mRead.load(std::memory_order_relaxed);
+    if (targetWritePos > w)
+        targetWritePos = w;
+    if (targetWritePos <= r)
+        return 0;
+    uint64_t drop = targetWritePos - r;
+    const uint64_t available = w - r;
+    if (drop > available)
+        drop = available;
+    if (drop == 0)
+        return 0;
+    mRead.store(r + drop, std::memory_order_release);
+    return (size_t)drop;
 }
 
 size_t WdmRingBuffer::discard(size_t bytes)
@@ -2259,26 +2299,33 @@ void WdmBridge::parkLeakedBridge(std::shared_ptr<WdmBridge> bridge)
     parked.push_back(std::move(bridge));
 }
 
-void WdmBridge::close()
+void WdmBridge::releaseBridgeComOnWorker()
 {
-    if (mLeaked.load(std::memory_order_acquire))
-        return;
     if (mClient)
     {
-        mClient->Stop();
-        mClient->Release();
+        IAudioClient* client = mClient;
         mClient = nullptr;
+        vdReleaseComNow(client, true);
     }
     if (mDevice)
     {
-        mDevice->Release();
+        IMMDevice* device = mDevice;
         mDevice = nullptr;
+        vdReleaseComNow(device, false);
     }
     if (mMixFormat)
     {
         CoTaskMemFree(mMixFormat);
         mMixFormat = nullptr;
     }
+}
+
+void WdmBridge::close()
+{
+    if (mLeaked.load(std::memory_order_acquire))
+        return;
+    // R-2: the worker released these before exiting; direct fallback only.
+    releaseBridgeComOnWorker();
     if (mEvent)
     {
         CloseHandle(mEvent);
@@ -2833,6 +2880,13 @@ bool WdmCapture::open(const wchar_t* deviceName, WdmMode mode, bool loopback)
         // The worker is what finishes the IPC handshake and copies the mirror, so
         // without it the bridge can never become usable: undo everything.
         InterlockedExchange(&mRun, 0);
+        // P0-9: release the COM capture client created above before closing.
+        if (mCapture)
+        {
+            IAudioCaptureClient* cap = mCapture;
+            mCapture = nullptr;
+            vdReleaseComNow(cap, false);
+        }
         WdmBridge::close();
         return false;
     }
@@ -2892,8 +2946,9 @@ void WdmCapture::teardown()
 {
     if (mCapture)
     {
-        mCapture->Release();
+        IAudioCaptureClient* cap = mCapture;
         mCapture = nullptr;
+        vdReleaseComNow(cap, false);
     }
     WdmBridge::close();
 }
@@ -2990,7 +3045,8 @@ void WdmCapture::captureThread()
         {
             const ULONG frames = static_cast<ULONG>(f.sampleRate / 200);   // 5 ms
             chunkFrames = frames ? frames : 1;
-            chunkBytes  = chunkFrames * static_cast<ULONG>(f.bytesPerFrame);
+            const ULONG bpf = static_cast<ULONG>(f.bytesPerFrame > 0 ? f.bytesPerFrame : 1);
+            chunkBytes  = chunkFrames * bpf;
             // H4: never plan more than the ring can hold -- mIpcMappedBytes and
             // the validated RingSize are the hard bounds.
             const ULONG ringSize = mIpcShared ? mIpcShared->RingSize : 0;
@@ -2999,7 +3055,14 @@ void WdmCapture::captureThread()
                 const ULONG maxRing = static_cast<ULONG>(
                     vdMin<size_t>(ringSize, mIpcMappedBytes - sizeof(VD_SHARED_RING)));
                 if (chunkBytes > maxRing / 4)
-                    chunkBytes = vdMax<ULONG>(1, maxRing / 4);
+                {
+                    // P0-8: clamp whole frames first, then derive chunkBytes, so
+                    // chunkFrames / chunkBytes / data / convBuf stay consistent
+                    // and formatToFloat never reads past data.
+                    const ULONG maxChunkFrames = vdMax<ULONG>(1, (maxRing / 4) / bpf);
+                    chunkFrames = vdMin(chunkFrames, maxChunkFrames);
+                    chunkBytes = chunkFrames * bpf;
+                }
             }
             jitterBytes = static_cast<ULONG>(
                 (static_cast<ULONGLONG>(f.sampleRate) * f.bytesPerFrame * mIpcJitterMs) / 1000);
@@ -3072,7 +3135,13 @@ void WdmCapture::captureThread()
                 waitingForFill = false;
                 intervalCopiedBytes = 0;
                 if (rateOrChansChanged)
-                    mRing.discard(mRing.used());
+                {
+                    // P0-9 / R-5: never touch mRead from the producer thread;
+                    // ask the consumer to drop only data older than this write
+                    // cursor so newly arrived new-format audio is preserved.
+                    mRingDiscardTarget.store(mRing.writePos(), std::memory_order_release);
+                    mRingDiscardRequest.store(1, std::memory_order_release);
+                }
                 // build 55 (P2-1): wait for the kernel to acknowledge the reset
                 // request bit without timing out after 40 ms.  Until it is clear
                 // we skip copying and never align mIpcReadPos to a pre-reset head.
@@ -3170,20 +3239,12 @@ void WdmCapture::captureThread()
                         mIpcJitterMs += kJitterStepMs;
                         mLatencyMs.store(mIpcJitterMs, std::memory_order_relaxed);
                         recompute(fmt);
-                        // Move the read cursor back by the added depth so the extra
-                        // look-ahead is real, then keep it frame aligned.
-                        const LONG64 add = static_cast<LONG64>(
-                            (static_cast<ULONGLONG>(fmt.sampleRate) * fmt.bytesPerFrame *
-                             kJitterStepMs) / 1000);
-                        if (mIpcReadPos > add)
-                        {
-                            mIpcReadPos -= add;
-                            mIpcReadPos -= mIpcReadPos % fmt.blockAlign;
-                        }
-                        else
-                        {
-                            mIpcReadPos = 0;    // realign from scratch next pass
-                        }
+                        // P1-2.1: never rewind mIpcReadPos (that replayed up to
+                        // 5 ms of already-heard audio).  Instead wait for the
+                        // larger jitter cushion of NEW audio to arrive; the local
+                        // ring soft-fills any brief gap without repeating samples.
+                        waitingForFill = true;
+                        pendingTrimBytes = 0;
                         wdmLog("  IPC capture: active underrun -> jitter buffer %d ms",
                                mIpcJitterMs);
                     }
@@ -3476,6 +3537,15 @@ void WdmCapture::captureThread()
         if (fatal)
             break;
     }
+    // R-2: release the capture COM client on this MTA worker thread before
+    // ScopedCom balances CoUninitialize; teardown() then has nothing to do.
+    if (mCapture)
+    {
+        IAudioCaptureClient* cap = mCapture;
+        mCapture = nullptr;
+        vdReleaseComNow(cap, false);
+    }
+    releaseBridgeComOnWorker();
     // ScopedCom (declared above) balances CoUninitialize here.
 }
 
@@ -3549,6 +3619,10 @@ void WdmCapture::readFrames(float** out, int frameCount)
         return;
     }
 
+    // P0-9 / R-5: consumer-side ring discard request from the producer worker.
+    if (mRingDiscardRequest.exchange(0, std::memory_order_acq_rel) != 0)
+        mRing.discardUpTo(mRingDiscardTarget.load(std::memory_order_acquire));
+
     // M3: ONE snapshot for this whole call -- the ring read, the channel spread
     // and the resampler ratio all come from it, so a format change published
     // mid-block can never mix two layouts.
@@ -3564,10 +3638,11 @@ void WdmCapture::readFrames(float** out, int frameCount)
     // M2: detect a discontinuity (format change, host-rate change, reopen) and
     // reset the interpolators + arm the crossfade exactly once per change.
     const bool resampling = isResampling();
+    const int hostRate = hostSampleRate();   // P0-9: snapshot once
 
     // 1.2.17: a zero/unknown rate turns ratio into 0 or inf and the Lagrange
     // interpolator into a NaN factory.  Silence beats a disabled plug-in.
-    if (resampling && (fmt.sampleRate <= 0 || hostSampleRate() <= 0))
+    if (resampling && (fmt.sampleRate <= 0 || hostRate <= 0))
     {
         mBadRate.fetch_add(1, std::memory_order_relaxed);
         for (int ch = 0; ch < 2; ++ch)
@@ -3606,7 +3681,7 @@ void WdmCapture::readFrames(float** out, int frameCount)
     // differs from the DAW project rate, so interpolate endpoint -> project.
     if (resampling)
     {
-        const int host = hostSampleRate();
+        const int host = hostRate;
         const double ratio = static_cast<double>(fmt.sampleRate) /
                              static_cast<double>(host);          // in per out
         // P1-3 (1.2.12): pull only the frames this block cannot satisfy from the
@@ -3823,6 +3898,13 @@ bool WdmRender::open(const wchar_t* deviceName, WdmMode mode)
     if (!mThread)
     {
         InterlockedExchange(&mRun, 0);
+        // P0-9: release the COM render client created above before closing.
+        if (mRender)
+        {
+            IAudioRenderClient* ren = mRender;
+            mRender = nullptr;
+            vdReleaseComNow(ren, false);
+        }
         WdmBridge::close();
         return false;
     }
@@ -3870,8 +3952,9 @@ void WdmRender::teardown()
 {
     if (mRender)
     {
-        mRender->Release();
+        IAudioRenderClient* ren = mRender;
         mRender = nullptr;
+        vdReleaseComNow(ren, false);
     }
     WdmBridge::close();
 }
@@ -4004,14 +4087,20 @@ void WdmRender::renderThread()
         {
             const ULONG frames = static_cast<ULONG>(f.sampleRate / 200);   // 5 ms
             chunkFrames = frames ? frames : 1;
-            chunkBytes  = chunkFrames * static_cast<ULONG>(f.bytesPerFrame);
+            const ULONG bpf = static_cast<ULONG>(f.bytesPerFrame > 0 ? f.bytesPerFrame : 1);
+            chunkBytes  = chunkFrames * bpf;
             const ULONG ringSize = mIpcShared ? mIpcShared->RingSize : 0;
             if (ringSize > sizeof(VD_SHARED_RING) && mIpcMappedBytes > sizeof(VD_SHARED_RING))
             {
                 const ULONG maxRing = static_cast<ULONG>(
                     vdMin<size_t>(ringSize, mIpcMappedBytes - sizeof(VD_SHARED_RING)));
                 if (chunkBytes > maxRing / 4)
-                    chunkBytes = vdMax<ULONG>(1, maxRing / 4);
+                {
+                    // P0-8: clamp whole frames first, then derive chunkBytes.
+                    const ULONG maxChunkFrames = vdMax<ULONG>(1, (maxRing / 4) / bpf);
+                    chunkFrames = vdMin(chunkFrames, maxChunkFrames);
+                    chunkBytes = chunkFrames * bpf;
+                }
             }
             try
             {
@@ -4088,6 +4177,8 @@ void WdmRender::renderThread()
                 fmt = cur;
                 mFormatChanged.store(0, std::memory_order_release);
                 recompute(fmt);
+                // renderThread is the ring CONSUMER (reads/discards mRead only);
+                // discard() here obeys the SPSC contract.
                 if (rateOrChansChanged)
                     mRing.discard(mRing.used());
                 needPrebuffer = true;
@@ -4174,8 +4265,11 @@ void WdmRender::renderThread()
             const LONG64 rp = mIpcShared->ReadPos;
             if (wp - rp > static_cast<LONG64>(ringSize - chunkBytes))
             {
-                timerRes.enter();
-                Sleep(1);
+                // P2.3: nobody is consuming the mirror (no recorder on this
+                // Mic).  Back off at 8 ms and release the 1 ms timer resolution
+                // instead of spinning at 1000 Hz with the system timer pinned.
+                timerRes.leave();
+                Sleep(8);
                 continue;
             }
 
@@ -4231,6 +4325,13 @@ void WdmRender::renderThread()
     if (FAILED(hr))
     {
         failWasapi("GetBufferSize", hr);
+        if (mRender)
+        {
+            IAudioRenderClient* ren = mRender;
+            mRender = nullptr;
+            vdReleaseComNow(ren, false);
+        }
+        releaseBridgeComOnWorker();
         return;
     }
     std::vector<float> convBuf;
@@ -4293,6 +4394,14 @@ void WdmRender::renderThread()
             break;
         }
     }
+    // R-2: release the render COM client on this MTA worker thread before exit.
+    if (mRender)
+    {
+        IAudioRenderClient* ren = mRender;
+        mRender = nullptr;
+        vdReleaseComNow(ren, false);
+    }
+    releaseBridgeComOnWorker();
     // ScopedCom (declared above) balances CoUninitialize here.
 }
 
@@ -4387,6 +4496,9 @@ void WdmRender::writeFrames(float** in, int frameCount)
 
     // M2: detect a discontinuity once and reset/arm.
     const bool resampling = isResampling();
+    const int hostRate = hostSampleRate();   // P0-9: snapshot once
+    if (resampling && hostRate <= 0)
+        return;                              // no valid project rate -> skip block
     if (fmt.sequence != mLastFmtSeq || chans != mLastFmtChans ||
         resampling != mLastResampling)
     {
@@ -4407,6 +4519,19 @@ void WdmRender::writeFrames(float** in, int frameCount)
         return;
     }
 
+    // P1-2.3: sanitize the input BEFORE the fade so non-finite samples never
+    // enter applyFade() / mFadeLast (which would poison the fade for the whole
+    // ramp).  The host's buffer is our processBlock buffer.
+    for (int ch = 0; ch < chans && ch < 2; ++ch)
+    {
+        if (in[ch] == nullptr)
+            continue;
+        for (int i = 0; i < frameCount; ++i)
+        {
+            if (!std::isfinite(in[ch][i]))
+                in[ch][i] = 0.0f;
+        }
+    }
     // M2: ramp the first samples in (in place on the DAW buffer) and then
     // de-interleave once.  When no fade is pending applyFade() returns
     // immediately, so this stays a single pass over the block.
@@ -4424,7 +4549,7 @@ void WdmRender::writeFrames(float** in, int frameCount)
     // ---- rate adaptation (build 12): project rate -> endpoint rate ----------
     if (resampling)
     {
-        const double ratio   = static_cast<double>(hostSampleRate()) /
+        const double ratio   = static_cast<double>(hostRate) /
                                static_cast<double>(fmt.sampleRate);      // in per out
         // P1-3 (1.2.12): emit only the endpoint frames that the project material
         // actually fills, counting the frames carried from the previous block.

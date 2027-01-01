@@ -140,7 +140,14 @@ public:
     {
         PAGED_CODE();
 
-        m_pAdapterCommon = (PADAPTERCOMMON)UnknownAdapter; // weak ref.
+        // P0-4: hold a strong reference on the adapter common so a stream /
+        // miniport that outlives PnpHandler's Release() can never dereference a
+        // freed adapter.  Released in ~CMiniportWaveRT.
+        m_pAdapterCommon = (PADAPTERCOMMON)UnknownAdapter;
+        if (m_pAdapterCommon != NULL)
+        {
+            m_pAdapterCommon->AddRef();
+        }
 
         if (MiniportPair->WaveDescriptor)
         {

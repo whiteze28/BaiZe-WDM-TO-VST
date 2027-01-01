@@ -301,16 +301,16 @@ Say ""
 
 $eps = Get-BaiZeEndpoints
 if (-not $eps -or $eps.Count -eq 0) {
-    SayErr "没有找到任何 BaiZe 音频端点。"
-    SayErr "请先确认驱动已安装（设备管理器里应有 BaiZe Play 1~4 / BaiZe Mic 1~4），"
-    SayErr "或先在声音设置里把设备插上/启用一次，然后再运行本工具。"
-    $txt = $out -join "`r`n"
-    try { [System.IO.File]::WriteAllText((Join-Path ([Environment]::GetFolderPath('Desktop')) 'BaiZe默认格式报告.txt'), $txt, (New-Object System.Text.UTF8Encoding($true))) } catch { }
-    if (-not $NoPause -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) { Write-Host ""; Write-Host "按任意键退出..." -ForegroundColor Yellow; try { $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown') } catch { } }
-    exit 2
+    # P1-3.4: endpoints may have been renamed by the user; do NOT bail out here.
+    # The official COM path below matches by endpoint interface path (waveplay /
+    # wavemic) and KS properties, so it still works without the BaiZe name.
+    SayWarn "按名称未找到 BaiZe 端点（可能已改名），继续交给官方 COM 通道按设备接口路径匹配。"
+    $eps = @()
 }
 
-Say ("找到 {0} 个 BaiZe 端点：" -f $eps.Count)
+if ($eps.Count -gt 0) {
+    Say ("找到 {0} 个 BaiZe 端点：" -f $eps.Count)
+}
 foreach ($e in $eps) {
     $stTxt = switch ($e.State) { 1 { '正常' } 2 { '已禁用' } 4 { '不存在(幽灵)' } 8 { '已拔出(幽灵)' } default { "0x{0:X}" -f $e.State } }
     Say ("   [{0}] {1}" -f $e.Kind, $e.Name)

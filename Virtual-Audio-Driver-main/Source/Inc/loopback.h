@@ -193,6 +193,8 @@ public:
           m_ulCushionMs(LOOPBACK_MIC_CUSHION_MIN_MS),
           m_bPrefilling(TRUE),
           m_ullLastWriteTime(0),
+          m_ullPendingGrowTime(0),
+          m_ullLastCushionDecay(0),
           m_ulCushionGrowEvents(0)
     {
         KeInitializeSpinLock(&m_SpinLock);
@@ -254,6 +256,8 @@ public:
         m_ulCushionMs = LOOPBACK_MIC_CUSHION_MIN_MS;
         m_bPrefilling = TRUE;
         m_ullLastWriteTime = 0;
+        m_ullPendingGrowTime = 0;
+        m_ullLastCushionDecay = 0;
         m_ulCushionGrowEvents = 0;
         m_bInitialized = TRUE;
 
@@ -314,6 +318,11 @@ public:
         // build 58: a fresh capture starts by rebuilding the adaptive cushion.
         m_bPrefilling = TRUE;
         m_ullLastWriteTime = 0;
+        // P1-1.4: a stopped/reset capture starts again at the minimum 30 ms
+        // cushion instead of keeping a deepened 40-60 ms latency forever.
+        m_ulCushionMs = LOOPBACK_MIC_CUSHION_MIN_MS;
+        m_ullPendingGrowTime = 0;
+        m_ullLastCushionDecay = 0;
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
 
@@ -499,6 +508,9 @@ public:
     // underrun (producer recently active) it deepens the target by 10 ms and
     // rebuilds the cushion instead of staying permanently at zero.  Only the
     // Mic capture path calls this; the Play ring keeps using ReadAvailable().
+    // P1-1.4: a repeated write is required to confirm a mid-stream underrun, so
+    // a DAW pause (no new writes after the ring drains) never grows the cushion;
+    // long idle periods gradually decay it back to the 30 ms minimum.
     VOID ReadWithCushion(
         _Out_writes_bytes_(Bytes) PBYTE pData,
         _In_ ULONG Bytes,
@@ -522,6 +534,78 @@ public:
 
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_SpinLock, &oldIrql);
+
+        const ULONGLONG now = KeQueryInterruptTime();
+
+        // P1-1.4: evaluate a pending underrun candidate.  Only a producer write
+        // shortly AFTER the underrun means the stream was still alive (real
+        // scheduling jitter); a silent producer means the DAW stopped, so drop
+        // the candidate without growing latency.
+        if (m_ullPendingGrowTime != 0)
+        {
+            const BOOLEAN resumedSoon =
+                (m_ullLastWriteTime > m_ullPendingGrowTime &&
+                 (m_ullLastWriteTime - m_ullPendingGrowTime) <= LOOPBACK_MIC_PRODUCER_ACTIVE_HNS);
+            if (resumedSoon)
+            {
+                if (m_ulCushionMs < LOOPBACK_MIC_CUSHION_MAX_MS)
+                {
+                    m_ulCushionMs += LOOPBACK_MIC_CUSHION_STEP_MS;
+                    if (m_ulCushionMs > LOOPBACK_MIC_CUSHION_MAX_MS)
+                    {
+                        m_ulCushionMs = LOOPBACK_MIC_CUSHION_MAX_MS;
+                    }
+                    if (m_ulCushionGrowEvents != MAXULONG)
+                    {
+                        m_ulCushionGrowEvents++;
+                    }
+                }
+                m_ullPendingGrowTime = 0;
+            }
+            else if (now > m_ullPendingGrowTime &&
+                     (now - m_ullPendingGrowTime) > LOOPBACK_MIC_PRODUCER_ACTIVE_HNS)
+            {
+                m_ullPendingGrowTime = 0;
+            }
+        }
+
+        // P1-1.4: after a long silent window (DAW stopped/paused), decay the
+        // cushion one step per second back to the minimum 30 ms.
+        const BOOLEAN longIdle =
+            (m_ullLastWriteTime == 0) ||
+            (now >= m_ullLastWriteTime &&
+             (now - m_ullLastWriteTime) >= (LOOPBACK_MIC_PRODUCER_ACTIVE_HNS * 10ULL));
+        if (longIdle)
+        {
+            if (m_ulCushionMs > LOOPBACK_MIC_CUSHION_MIN_MS)
+            {
+                if (m_ullLastCushionDecay == 0)
+                {
+                    m_ullLastCushionDecay = now;
+                }
+                else if (now >= m_ullLastCushionDecay &&
+                         (now - m_ullLastCushionDecay) >= 10000000ULL)
+                {
+                    if (m_ulCushionMs > LOOPBACK_MIC_CUSHION_MIN_MS + LOOPBACK_MIC_CUSHION_STEP_MS)
+                    {
+                        m_ulCushionMs -= LOOPBACK_MIC_CUSHION_STEP_MS;
+                    }
+                    else
+                    {
+                        m_ulCushionMs = LOOPBACK_MIC_CUSHION_MIN_MS;
+                    }
+                    m_ullLastCushionDecay = now;
+                }
+            }
+            else
+            {
+                m_ullLastCushionDecay = 0;
+            }
+        }
+        else
+        {
+            m_ullLastCushionDecay = 0;
+        }
 
         if (m_ullReadPos > m_ullWritePos)
         {
@@ -572,26 +656,14 @@ public:
                 m_ulUnderrunEvents++;
             }
 
-            // Deepen the cushion only if the producer was recently active.  A
-            // deliberate DAW stop/idle must not grow latency; it simply leaves
-            // the ring in prefill state so the next playback starts with a
-            // fresh cushion.  On a real underrun, refill instead of leaving the
-            // capture permanently on the edge.
-            const ULONGLONG now = KeQueryInterruptTime();
+            // P1-1.4: remember the underrun candidate; growth is decided only
+            // when the producer writes again shortly afterwards.
             const BOOLEAN producerActive =
                 (m_ullLastWriteTime != 0 && now >= m_ullLastWriteTime &&
                  (now - m_ullLastWriteTime) <= LOOPBACK_MIC_PRODUCER_ACTIVE_HNS);
-            if (producerActive && m_ulCushionMs < LOOPBACK_MIC_CUSHION_MAX_MS)
+            if (producerActive && m_ullPendingGrowTime == 0)
             {
-                m_ulCushionMs += LOOPBACK_MIC_CUSHION_STEP_MS;
-                if (m_ulCushionMs > LOOPBACK_MIC_CUSHION_MAX_MS)
-                {
-                    m_ulCushionMs = LOOPBACK_MIC_CUSHION_MAX_MS;
-                }
-                if (m_ulCushionGrowEvents != MAXULONG)
-                {
-                    m_ulCushionGrowEvents++;
-                }
+                m_ullPendingGrowTime = now;
             }
             m_bPrefilling = TRUE;
         }
@@ -599,14 +671,12 @@ public:
         KeReleaseSpinLock(&m_SpinLock, oldIrql);
     }
 
-    // Current adaptive cushion target in ms (guarded by the ring spinlock).
-    ULONG CushionTargetMs()
+    // Current adaptive cushion target in ms.  Lock-free read of the volatile
+    // shadow (updated under m_SpinLock) so the 2 ms IPC cycle does not take the
+    // ring spinlock just to publish the UI latency.
+    ULONG CushionTargetMs() const
     {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&m_SpinLock, &oldIrql);
-        const ULONG ms = m_ulCushionMs;
-        KeReleaseSpinLock(&m_SpinLock, oldIrql);
-        return ms;
+        return (ULONG)m_ulCushionMs;
     }
 
     // Consumer side.  Called from the capture stream's timer DPC (DISPATCH_LEVEL).
@@ -693,10 +763,13 @@ private:
     ULONGLONG      m_ullOverflowDropBytes;
     ULONG          m_ulUnderrunEvents;
     ULONGLONG      m_ullUnderrunZeroBytes;
-    // build 58 adaptive Mic jitter cushion (guarded by m_SpinLock).
-    ULONG          m_ulCushionMs;
+    // build 58 adaptive Mic jitter cushion (writes guarded by m_SpinLock; the
+    // volatile shadow is safe for lock-free reads by the IPC thread).
+    volatile ULONG m_ulCushionMs;
     BOOLEAN        m_bPrefilling;
     ULONGLONG      m_ullLastWriteTime;      // 100 ns interrupt time of last Write
+    ULONGLONG      m_ullPendingGrowTime;    // underrun candidate timestamp
+    ULONGLONG      m_ullLastCushionDecay;   // long-idle decay pacing
     ULONG          m_ulCushionGrowEvents;
 };
 

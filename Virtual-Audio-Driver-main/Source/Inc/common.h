@@ -121,9 +121,13 @@ Abstract:
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 
-#define MINWAVERT_POOLTAG           'RWNM'
-#define MINTOPORT_POOLTAG           'RTNM'
-#define MINADAPTER_POOLTAG          'uAyS'
+// P0-5: operator new/delete (NewDelete.cpp) allocate and free with
+// VIRTUALAUDIODRIVER_POOLTAG.  Keep every object pool tag identical to that
+// single tag so Driver Verifier pool tracking (0xC4/0xC2) never sees a
+// mismatched allocate/free tag.
+#define MINWAVERT_POOLTAG           VIRTUALAUDIODRIVER_POOLTAG
+#define MINTOPORT_POOLTAG           VIRTUALAUDIODRIVER_POOLTAG
+#define MINADAPTER_POOLTAG          VIRTUALAUDIODRIVER_POOLTAG
 
 typedef enum
 {
@@ -331,6 +335,7 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
     STDMETHOD_(BOOL,            MixerMuteRead)
     (
         THIS_
+        _In_  eDeviceType         DeviceType,
         _In_  ULONG               Index,
         _In_  ULONG               Channel
     ) PURE;
@@ -338,6 +343,7 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
     STDMETHOD_(VOID,            MixerMuteWrite)
     (
         THIS_
+        _In_  eDeviceType         DeviceType,
         _In_  ULONG               Index,
         _In_  ULONG               Channel,
         _In_  BOOL                Value
@@ -357,6 +363,7 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
     STDMETHOD_(LONG,            MixerVolumeRead) 
     ( 
         THIS_
+        _In_  eDeviceType         DeviceType,
         _In_  ULONG               Index,
         _In_  ULONG               Channel
     ) PURE;
@@ -364,6 +371,7 @@ DECLARE_INTERFACE_(IAdapterCommon, IUnknown)
     STDMETHOD_(VOID,            MixerVolumeWrite) 
     ( 
         THIS_
+        _In_  eDeviceType         DeviceType,
         _In_  ULONG               Index,
         _In_  ULONG               Channel,
         _In_  LONG                Value 

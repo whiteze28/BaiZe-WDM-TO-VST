@@ -84,7 +84,8 @@ echo   Common sample rates: 44100  48000  88200  96000  176400  192000
 set "R="
 set /p "R=  Sample rate (Hz) [48000]: "
 if "%R%"=="" set "R=48000"
-echo %R%|findstr /r "^[0-9][0-9]*$" >nul || (echo   [ERROR] sample rate must be a number & pause & goto :menu)
+powershell -NoProfile -Command "if(-not ($env:R -match '^[0-9]+$')){exit 1}"
+if errorlevel 1 (echo   [ERROR] sample rate must be a number & pause & goto :menu)
 set "ARGS=-Rate %R% -Bits %B%"
 goto :run
 

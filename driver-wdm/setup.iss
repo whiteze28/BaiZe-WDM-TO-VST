@@ -2,7 +2,7 @@
 ; BaiZe Audio WDM Virtual Audio Suite - Inno Setup script
 ;
 ; Bundles:
-;   1) BaiZe WDM Driver (build 57, test-signed)
+;   1) BaiZe WDM Driver (build 61, test-signed)
 ;   2) WDM-TO-VST.vst3 & VST-TO-WDM.vst3 (optional task, checked by default)
 ;   3) BaiZeControl.exe desktop console + desktop/start-menu shortcuts
 ;   4) BaiZeEndpointRenamer + set_default_format_com.ps1
@@ -87,6 +87,7 @@ var
   RateCombo: TNewComboBox;
   InstallResultCode: Integer;
   UninstallResultCode: Integer;
+  HadPreviousInstall: Boolean;
 
 function CreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: LongWord;
   lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes,
@@ -229,7 +230,13 @@ begin
   if Exec(GetPowerShell64(), PsArgs, '', SW_HIDE, ewWaitUntilTerminated, Rc) then
   begin
     if (ModeName = 'Detect') and FileExists(OutFile) and LoadStringFromFile(OutFile, S) then
+    begin
+      // check_occupiers.ps1 writes UTF-8 WITH BOM: strip the EF BB BF prefix
+      // before decoding so it does not become a leading U+FEFF in comparisons.
+      if (Length(S) >= 3) and (Copy(S, 1, 3) = Chr($EF) + Chr($BB) + Chr($BF)) then
+        Delete(S, 1, 3);
       Result := Trim(UTF8Decode(S));
+    end;
   end;
   if ModeName = 'Detect' then
     DeleteFile(OutFile);
@@ -440,8 +447,60 @@ begin
     Space + IntToStr(GetSelectedBits()) + '-bit PCM / ' + IntToStr(GetSelectedRate()) + ' Hz';
 end;
 
+procedure BackupPreviousInstall;
+var
+  BDir, AppDir, VstDir: String;
+  Rc: Integer;
+begin
+  BDir := ExpandConstant('{tmp}\baize_prev');
+  if DirExists(BDir) then
+    DelTree(BDir, True, True, True);
+  ForceDirectories(BDir);
+  AppDir := ExpandConstant('{app}');
+  VstDir := ExpandConstant('{commoncf64}\VST3\BaiZeAudio');
+  HadPreviousInstall := DirExists(AppDir) or DirExists(VstDir) or
+    RegKeyExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B5A3E7F1-2C4D-4E8A-9B6F-1D2C3A4B5C6D}_is1');
+  if DirExists(AppDir) then
+    Exec('robocopy.exe', '"' + AppDir + '" "' + BDir + '\app" /E /NFL /NDL /NJH /NJS /NP', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  if DirExists(VstDir) then
+    Exec('robocopy.exe', '"' + VstDir + '" "' + BDir + '\vst3" /E /NFL /NDL /NJH /NJS /NP', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  if RegKeyExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B5A3E7F1-2C4D-4E8A-9B6F-1D2C3A4B5C6D}_is1') then
+    Exec('reg.exe', 'export "HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B5A3E7F1-2C4D-4E8A-9B6F-1D2C3A4B5C6D}_is1" "' + BDir + '\uninstall.reg" /y', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+end;
+
+procedure RestorePreviousInstall;
+var
+  BDir, AppDir, VstDir: String;
+  Rc: Integer;
+begin
+  BDir := ExpandConstant('{tmp}\baize_prev');
+  AppDir := ExpandConstant('{app}');
+  VstDir := ExpandConstant('{commoncf64}\VST3\BaiZeAudio');
+  if DirExists(BDir + '\app') then
+  begin
+    DelTree(AppDir, True, True, True);
+    Exec('robocopy.exe', '"' + BDir + '\app" "' + AppDir + '" /E /NFL /NDL /NJH /NJS /NP', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  end;
+  if DirExists(BDir + '\vst3') then
+  begin
+    DelTree(VstDir, True, True, True);
+    ForceDirectories(ExpandConstant('{commoncf64}\VST3'));
+    Exec('robocopy.exe', '"' + BDir + '\vst3" "' + VstDir + '" /E /NFL /NDL /NJH /NJS /NP', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  end;
+  if FileExists(BDir + '\uninstall.reg') then
+    Exec('reg.exe', 'import "' + BDir + '\uninstall.reg"', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+end;
+
 procedure CleanupFailedInstall;
 begin
+  // P0-10: if a previous working installation existed, restore it instead of
+  // deleting the user's VST3/app/uninstall entry and leaving the new driver
+  // package orphaned in the DriverStore.
+  if HadPreviousInstall then
+  begin
+    RestorePreviousInstall;
+    Exit;
+  end;
   if WizardIsTaskSelected('installvst3') then
   begin
     DelTree(ExpandConstant('{commoncf64}\VST3\BaiZeAudio'), True, True, True);
@@ -508,6 +567,7 @@ begin
     MsgBox('无法启动 PowerShell 安装脚本，请以管理员身份运行本安装程序。', mbError, MB_OK);
     CleanupFailedInstall;
   end;
+  DelTree(ExpandConstant('{tmp}\baize_prev'), True, True, True);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -517,6 +577,9 @@ begin
   if CurStep = ssInstall then
   begin
     Exec('taskkill.exe', '/F /IM BaiZeControl.exe', '', SW_HIDE, ewWaitUntilTerminated, KillRc);
+    // P0-10: snapshot the previous install BEFORE removing/replacing files so a
+    // failed driver install can roll back to the working version.
+    BackupPreviousInstall;
     if WizardIsTaskSelected('installvst3') then
     begin
       DelTree(ExpandConstant('{commoncf64}\VST3\BaiZeAudio'), True, True, True);

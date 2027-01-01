@@ -86,23 +86,34 @@ Copy-Item $sys (Join-Path $staged "$Name.sys") -Force
 Copy-Item $cat.FullName (Join-Path $staged $catName) -Force
 
 $ddf = Join-Path $staged 'pkg.ddf'
+# P1-3.4: quote paths in the DDF, keep it ASCII, and check makecab's exit code.
+$outDirDdf = $OutDir
+$stagedAscii = $staged
+if ($outDirDdf -match '[^\x00-\x7F]') {
+    # makecab's DDF parser uses the ANSI/OEM code page; fall back to a short path.
+    $short = (& cmd.exe /c "for %I in (`"$outDirDdf`") do @echo %~sI" 2>$null | Select-Object -First 1)
+    if ($short) { $outDirDdf = $short.Trim() }
+}
 @"
-.Set CabinetNameTemplate=$Name.cab
-.Set DiskDirectoryTemplate=$OutDir
+.Set CabinetNameTemplate="$Name.cab"
+.Set DiskDirectoryTemplate="$outDirDdf"
 .Set CompressionType=MSZIP
 .Set Cabinet=on
 .Set Compress=on
-$Name.inf
-$Name.sys
-$catName
+"$Name.inf"
+"$Name.sys"
+"$catName"
 "@ | Set-Content -Path $ddf -Encoding ASCII
 
 Push-Location $staged
+$cabRc = 1
 try {
     & makecab.exe /f pkg.ddf | Out-Null
+    $cabRc = $LASTEXITCODE
 } finally {
     Pop-Location
 }
+if ($cabRc -ne 0) { Bad "makecab 失败 (exit $cabRc)"; Remove-Item $staged -Recurse -Force -ErrorAction SilentlyContinue; exit 1 }
 
 $cab = Join-Path $OutDir "$Name.cab"
 if (-not (Test-Path $cab)) { Bad "makecab 没产出 $cab"; exit 1 }

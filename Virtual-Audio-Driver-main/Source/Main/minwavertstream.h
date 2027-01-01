@@ -148,6 +148,14 @@ protected:
     ULONG                       m_ulRenderFrameResidual;
     KSPIN_LOCK                  m_PositionSpinLock;
     KSPIN_LOCK                  m_NotificationListLock;
+    // P1-1.5: deferred endpoint format publication (set in Init, published only
+    // after all allocations + StreamCreated succeed).
+    BOOLEAN                     m_bHavePendingFormat;
+    ULONG                       m_pendingSubFormat;
+    ULONG                       m_pendingRate;
+    ULONG                       m_pendingChannels;
+    ULONG                       m_pendingBits;
+    ULONG                       m_pendingBlockAlign;
     // Member variable as config params for tone generator
     ULONG                       m_ulHostCaptureToneFrequency;
     // If abs(m_dwHostCaptureToneAmplitude) + abs(m_dwHostCaptureToneDCValue) > 100

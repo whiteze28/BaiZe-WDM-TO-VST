@@ -63,6 +63,26 @@ bool channelPaintStateEqual(const ChannelStatus& a, const ChannelStatus& b)
            a.ipcSampleRate == b.ipcSampleRate;
 }
 
+int compareVersionText(const juce::String& a, const juce::String& b)
+{
+    auto parts = [](const juce::String& s) {
+        juce::StringArray out;
+        out.addTokens(s.trim(), ".", "");
+        return out;
+    };
+    const auto pa = parts(a);
+    const auto pb = parts(b);
+    const int n = juce::jmax(pa.size(), pb.size());
+    for (int i = 0; i < n; ++i)
+    {
+        const int va = i < pa.size() ? pa[i].getIntValue() : 0;
+        const int vb = i < pb.size() ? pb[i].getIntValue() : 0;
+        if (va < vb) return -1;
+        if (va > vb) return 1;
+    }
+    return 0;
+}
+
 bool driverPaintStateEqual(const DriverOverview& a, const DriverOverview& b)
 {
     return a.deviceInstalled == b.deviceInstalled &&
@@ -357,9 +377,30 @@ MainComponent::MainComponent()
     startTimerHz(20);
 }
 
+namespace
+{
+class MainBgJob : public juce::ThreadPoolJob
+{
+public:
+    explicit MainBgJob(std::function<void()> f) : ThreadPoolJob("BaiZeBG"), fn(std::move(f)) {}
+    JobStatus runJob() override
+    {
+        if (fn) fn();
+        return jobHasFinished;
+    }
+    std::function<void()> fn;
+};
+}
+
+void MainComponent::runBackground(std::function<void()> fn)
+{
+    mBackgroundPool.addJob(new MainBgJob(std::move(fn)), true);
+}
+
 MainComponent::~MainComponent()
 {
     stopTimer();
+    mBackgroundPool.removeAllJobs(true, 30000);
     {
         std::lock_guard<std::mutex> lk(mProbeMutex);
         mProbeStop = true;
@@ -421,11 +462,17 @@ void MainComponent::timerCallback()
     if (++mProbeTick >= 20)
     {
         mProbeTick = 0;
-        // build 57 (OPT-6): one light probe per second (registry IpcStatus +
-        // mapped IPC rings only).  File versions, PnP topology and endpoint
-        // properties are cached and refreshed only on startup, manual refresh,
-        // an action, or a real endpoint arrival/removal notification.
-        refreshNow(false, false);
+        // P3.3: skip the 1 Hz light probe while the window is minimized.
+        bool minimized = false;
+        if (auto* peer = getPeer())
+            minimized = peer->isMinimised();
+        if (!minimized)
+        {
+            // build 57 (OPT-6): one light probe per second (registry IpcStatus +
+            // mapped IPC rings only).  Static data refreshes on startup, manual
+            // refresh, an action, or an endpoint notification.
+            refreshNow(false, false);
+        }
     }
 }
 
@@ -567,7 +614,7 @@ void MainComponent::startRenameAsync(std::array<juce::String, 8> targets)
     repaint();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    std::thread([safe, targets = std::move(targets)]() {
+    runBackground([safe, targets = std::move(targets)]() {
         // A local backend keeps the worker independent from the component's
         // lifetime (closing the window cannot destroy an in-flight COM call).
         BaiZeBackend backend;
@@ -582,7 +629,7 @@ void MainComponent::startRenameAsync(std::array<juce::String, 8> targets)
             if (r.ok)
                 safe->refreshNow(true, true);
         });
-    }).detach();
+    });
 }
 
 void MainComponent::handleApplyAllNames()
@@ -626,7 +673,7 @@ void MainComponent::handleSetDefaultFormat(int bitsPerSample)
     repaint();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    std::thread([safe, bitsPerSample]() {
+    runBackground([safe, bitsPerSample]() {
         BaiZeBackend backend;
         const ActionResult r = backend.setAllDefaultFormat(48000, bitsPerSample);
         juce::MessageManager::callAsync([safe, r]() {
@@ -638,7 +685,7 @@ void MainComponent::handleSetDefaultFormat(int bitsPerSample)
             safe->repaint();
             safe->refreshNow(false, true);
         });
-    }).detach();
+    });
 }
 
 void MainComponent::handleExportDiag()
@@ -782,6 +829,9 @@ void MainComponent::confirmDeleteLogs(bool all)
 
 void MainComponent::deleteLogFiles(const std::vector<juce::File>& files)
 {
+    // R-6: only count the bytes of files that will actually be deleted; a
+    // BaiZeUpdates directory skipped while downloading must not inflate freed.
+    const bool updateBusy = mUpdateBusy.load(std::memory_order_acquire);
     juce::int64 freed = 0;
     for (const auto& it : mLogItems)
     {
@@ -789,29 +839,52 @@ void MainComponent::deleteLogFiles(const std::vector<juce::File>& files)
         {
             if (it.file == f)
             {
+                if (updateBusy && f.getFileName().equalsIgnoreCase("BaiZeUpdates"))
+                    break;
                 freed += it.sizeBytes;
                 break;
             }
         }
     }
 
-    int removed = 0, failed = 0;
-    mBackend.deleteTemporaryLogs(files, removed, failed);
-    refreshTemporaryLogs();
-
-    juce::String msg = BzUi::C("\xe5\xb7\xb2\xe5\x88\xa0\xe9\x99\xa4 ") +
-                       juce::String(removed) +
-                       BzUi::C(" \xe9\xa1\xb9\xe6\x97\xa5\xe5\xbf\x97");
-    if (removed > 0 && freed > 0)
-        msg += " (" + formatByteSize(freed) + ")";
-    if (failed > 0)
-    {
-        msg += BzUi::C("\xef\xbc\x9b") + juce::String(failed) +
-               BzUi::C(" \xe9\xa1\xb9\xe5\x88\xa0\xe9\x99\xa4\xe5\xa4\xb1\xe8\xb4\xa5\xef\xbc\x88\xe5\x8f\xaf\xe8\x83\xbd\xe6\xad\xa3\xe8\xa2\xab\xe5\x8d\xa0\xe7\x94\xa8\xef\xbc\x89");
-    }
-    mStatusIsError = (failed > 0);
-    mStatusFooter = msg;
-    repaint();
+    // P1-3.3: perform the deletion on the background pool; skip the
+    // %TEMP%\BaiZeUpdates cache while an update download is in progress.
+    juce::Component::SafePointer<MainComponent> safe(this);
+    runBackground([safe, files, freed, updateBusy]() {
+        std::vector<juce::File> todo;
+        int skipped = 0;
+        for (const auto& f : files)
+        {
+            if (updateBusy && f.getFileName().equalsIgnoreCase("BaiZeUpdates"))
+            {
+                ++skipped;
+                continue;
+            }
+            todo.push_back(f);
+        }
+        BaiZeBackend backend;
+        int removed = 0, failed = 0;
+        backend.deleteTemporaryLogs(todo, removed, failed);
+        failed += skipped;
+        juce::MessageManager::callAsync([safe, removed, failed, freed]() {
+            if (!safe)
+                return;
+            safe->refreshTemporaryLogs();
+            juce::String msg = BzUi::C("\xe5\xb7\xb2\xe5\x88\xa0\xe9\x99\xa4 ") +
+                               juce::String(removed) +
+                               BzUi::C(" \xe9\xa1\xb9\xe6\x97\xa5\xe5\xbf\x97");
+            if (removed > 0 && freed > 0)
+                msg += " (" + formatByteSize(freed) + ")";
+            if (failed > 0)
+            {
+                msg += BzUi::C("\xef\xbc\x9b") + juce::String(failed) +
+                       BzUi::C(" \xe9\xa1\xb9\xe5\x88\xa0\xe9\x99\xa4\xe5\xa4\xb1\xe8\xb4\xa5\xef\xbc\x88\xe5\x8f\xaf\xe8\x83\xbd\xe6\xad\xa3\xe8\xa2\xab\xe5\x8d\xa0\xe7\x94\xa8\xef\xbc\x89");
+            }
+            safe->mStatusIsError = (failed > 0);
+            safe->mStatusFooter = msg;
+            safe->repaint();
+        });
+    });
 }
 
 void MainComponent::appendUpdateLog(const juce::String& line)
@@ -838,10 +911,16 @@ void MainComponent::handleCheckUpdate()
 
     const juce::String ctrlVer = mSnapshot.driver.controlVersion;
     const juce::String drvBuild = mSnapshot.driver.driverBuild;
-    const juce::String plgVer = mSnapshot.driver.wdmToVstVersion;
+    // R-6: pass the OLDER of the two VST3 plugin versions so a plugin-only
+    // update is not hidden when WDM-TO-VST is newer than VST-TO-WDM.
+    juce::String plgVer = mSnapshot.driver.wdmToVstVersion;
+    const juce::String plgVer2 = mSnapshot.driver.vstToWdmVersion;
+    if (plgVer.isEmpty() ||
+        (plgVer2.isNotEmpty() && compareVersionText(plgVer2, plgVer) < 0))
+        plgVer = plgVer2;
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    std::thread([safe, url, ctrlVer, drvBuild, plgVer]() {
+    runBackground([safe, url, ctrlVer, drvBuild, plgVer]() {
         const auto outcome = BaiZeUpdater::checkManifestSync(url, ctrlVer, drvBuild, plgVer);
         juce::MessageManager::callAsync([safe, outcome]() {
             if (!safe)
@@ -870,7 +949,7 @@ void MainComponent::handleCheckUpdate()
             }
             safe->repaint();
         });
-    }).detach();
+    });
 }
 
 void MainComponent::handleDownloadUpdate()
@@ -905,7 +984,7 @@ void MainComponent::handleDownloadUpdate()
     appendUpdateLog(BzUi::C("\xe5\xbc\x80\xe5\xa7\x8b\xe4\xb8\x8b\xe8\xbd\xbd: ") + url);
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    std::thread([safe, url, sha, target]() {
+    runBackground([safe, url, sha, target]() {
         juce::String msg;
         const bool ok = BaiZeUpdater::downloadAndVerifySync(url, sha, target, msg);
         juce::MessageManager::callAsync([safe, ok, msg, target]() {
@@ -941,7 +1020,7 @@ void MainComponent::handleDownloadUpdate()
             }
             safe->repaint();
         });
-    }).detach();
+    });
 }
 
 void MainComponent::handleShowManifestTemplate()

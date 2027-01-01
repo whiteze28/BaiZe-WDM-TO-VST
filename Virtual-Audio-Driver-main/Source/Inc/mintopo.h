@@ -48,7 +48,7 @@ public:
         _In_opt_    PVOID                   DeviceContext
     )
     : CUnknown(UnknownOuter),
-      CMiniportTopologyVirtualAudioDriver(FilterDesc, DeviceMaxChannels),
+      CMiniportTopologyVirtualAudioDriver(FilterDesc, DeviceMaxChannels, DeviceType),
       m_DeviceType(DeviceType),
       m_DeviceContext(DeviceContext)
     {

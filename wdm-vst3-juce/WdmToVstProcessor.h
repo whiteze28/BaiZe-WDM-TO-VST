@@ -96,7 +96,14 @@ public:
         const int maxBlk = juce::jmax(32, samplesPerBlock);
         mMaxBlock.store(maxBlk);
         if (mSpare.size() < static_cast<size_t>(maxBlk))
-            mSpare.assign(static_cast<size_t>(maxBlk), 0.0f);
+        {
+            // P1-2.3: wait for in-flight audio callbacks before growing mSpare.
+            WdmPrepareExclusiveScope excl(mPrepareGrowing);
+            for (int w = 0; w < 50 && mAudioCallCount.load(std::memory_order_seq_cst) != 0; ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (mAudioCallCount.load(std::memory_order_seq_cst) == 0)
+                mSpare.assign(static_cast<size_t>(maxBlk), 0.0f);
+        }
         auto cap = currentBridgeShared();
         if (cap)
         {
@@ -132,6 +139,15 @@ public:
             explicit ReaderScope(std::atomic<int>& r) : c(r) { c.fetch_add(1, std::memory_order_acq_rel); }
             ~ReaderScope() { c.fetch_sub(1, std::memory_order_acq_rel); }
         } readerScope(mActiveReaders);
+
+        // P1-2.3: audio callback admission around mSpare growth in prepareToPlay.
+        WdmAudioCallScope audioScope(mAudioCallCount);
+        if (mPrepareGrowing.load(std::memory_order_seq_cst))
+        {
+            buffer.clear();
+            updateMeter(buffer);
+            return;
+        }
 
         // H2: lock-free.  The pointed-to bridge is kept alive by mBridgeShared /
         // the retired list, so it cannot be destroyed between this load and the
@@ -250,13 +266,11 @@ public:
     {
         const WdmMode use = effectiveMode(mode);
         mMode.store(use);
-        auto cap = currentBridgeShared();
-        if (use == WdmMode::IpcSharedMemory && cap && cap->isOpen() &&
-            cap->mode() == use)
-            return true;
-        if (use == WdmMode::WasapiExclusive && cap && cap->isOpen() &&
-            cap->mode() == use)
-            return true;
+        // P1-2.2: always notify the open worker.  Even when the requested mode
+        // matches the published bridge (e.g. the user explicitly clicks WASAPI
+        // while the auto fallback is already running), the worker must observe a
+        // new generation to clear its ipcRecheck flag; an identical healthy bridge
+        // is merged and not rebuilt.
         requestOpen();
         return true;
     }
@@ -506,7 +520,13 @@ private:
         }
         for (auto& entry : gone)
         {
-            if (entry.bridge && (activeReadersRemain || entry.bridge->wasLeaked()))
+            if (!entry.bridge)
+                continue;
+            // P0-7: close() the bridge before checking wasLeaked(); otherwise a
+            // worker that fails to stop only sets mLeaked inside the destructor
+            // and the members are freed underneath the live worker (UAF).
+            entry.bridge->close();
+            if (activeReadersRemain || entry.bridge->wasLeaked())
             {
                 wdmLog("WDM-TO-VST: parking retired bridge for process lifetime");
                 WdmBridge::parkLeakedBridge(std::move(entry.bridge));
@@ -1005,13 +1025,14 @@ private:
     std::shared_ptr<WdmCapture>           mBridgeShared;
     mutable std::mutex                    mRetiredMutex;
     std::vector<RetiredBridge>            mRetired;
-    std::vector<std::shared_ptr<WdmCapture>> mParked;
     std::atomic<int>                      mActiveReaders{ 0 };
     std::shared_ptr<std::atomic<bool>>    mAlive{ std::make_shared<std::atomic<bool>>(true) };
 
     // O1: audio-thread scratch (no per-block allocation).
     std::vector<float*>     mPtrs;
     std::vector<float>      mSpare;
+    std::atomic<int>        mAudioCallCount{ 0 };
+    std::atomic<bool>       mPrepareGrowing{ false };
 
     // ---- open worker (H2 + 1.2.10 request protocol) -------------------------
     // The request is the GENERATION COUNTER plus its content, both protected by

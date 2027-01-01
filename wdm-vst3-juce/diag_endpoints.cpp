@@ -154,12 +154,13 @@ static void dump(EDataFlow flow, const wchar_t* tag)
                 PropVariantInit(&v);
                 if (FAILED(ps->GetAt(k, &key)) || FAILED(ps->GetValue(key, &v)))
                     continue;
-                wchar_t kb[72];
-                swprintf(kb, L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x},%lu",
+                wchar_t kb[96];
+                swprintf_s(kb, _countof(kb),
+                    L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x},%lu",
                     key.fmtid.Data1, key.fmtid.Data2, key.fmtid.Data3,
                     key.fmtid.Data4[0], key.fmtid.Data4[1], key.fmtid.Data4[2], key.fmtid.Data4[3],
                     key.fmtid.Data4[4], key.fmtid.Data4[5], key.fmtid.Data4[6], key.fmtid.Data4[7],
-                    key.pid);
+                    (unsigned long)key.pid);
                 if (v.vt == VT_LPWSTR)
                     out(L"      %s = \"%s\"\n", kb, v.pwszVal);
                 else if (v.vt == VT_UI4)
@@ -203,8 +204,14 @@ static void dumpInterfaces()
 
         DWORD req = 0;
         SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, NULL, 0, &req, NULL);
+        // Always allocate at least sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W):
+        // cbSize is written into the buffer and must not overflow a 1-byte fallback.
+        const size_t allocSize = (req > sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W))
+                                     ? static_cast<size_t>(req)
+                                     : sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
         auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(
-            new BYTE[req ? req : 1]);
+            new BYTE[allocSize]);
+        ZeroMemory(detail, allocSize);
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
         std::wstring path;
         if (SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, detail, req, &req, NULL))
@@ -236,9 +243,14 @@ int wmain()
     dumpInterfaces();
     if (comCounted)
         CoUninitialize();
-    if (gLog)
-        fclose(gLog);
+    // P1-2.4: emit the final line BEFORE closing gLog (out() writes to gLog),
+    // then clear the pointer so no later use can touch a closed FILE*.
     out(L"\nDone. 结果也写入了同目录的 diag_output.txt\n按回车退出...");
+    if (gLog)
+    {
+        fclose(gLog);
+        gLog = nullptr;
+    }
     getchar();
     return 0;
 }

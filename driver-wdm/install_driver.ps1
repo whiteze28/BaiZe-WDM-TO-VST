@@ -71,12 +71,27 @@ function Enable-TestMode {
     Write-Host '  完成'
 }
 
+function Invoke-NativeCapture {
+    # P1-3.4: native stderr with 2>&1 under $ErrorActionPreference='Stop' can be
+    # turned into a terminating NativeCommandError in Windows PowerShell 5.1.
+    # Run native tools with ErrorActionPreference=Continue and return code + text.
+    param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string[]]$ArgList)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& $Exe @ArgList 2>&1 | ForEach-Object { ([string]$_).Trim() })
+        return @{ Code = $LASTEXITCODE; Out = $out }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Test-DriverNodePresent([string]$hwId) {
     # Match by hardware ID with devcon (the actual PnP instance ID may be
     # ROOT\MEDIA\0001, so a Get-PnpDevice InstanceId prefix check is unreliable).
     try {
-        $out = @(& $devcon find $hwId 2>&1 | ForEach-Object { ([string]$_).Trim() })
-        return [bool]($out | Where-Object { $_ -match '^(?i)ROOT\\' })
+        $r = Invoke-NativeCapture -Exe $devcon -ArgList @('find', $hwId)
+        return [bool]($r.Out | Where-Object { $_ -match '^(?i)ROOT\\' })
     } catch { return $false }
 }
 
@@ -89,15 +104,15 @@ function Remove-OldDriver {
             Write-Host "  未发现旧设备节点 $hwId"
             continue
         }
-        & $devcon remove $hwId 2>&1 | Out-Null
-        $rc = $LASTEXITCODE
+        $rr = Invoke-NativeCapture -Exe $devcon -ArgList @('remove', $hwId)
+        $rc = $rr.Code
         if ($rc -eq 1 -and -not $retriedAudioSrv) {
             $retriedAudioSrv = $true
             Write-Host "  设备 $hwId 暂时被占用 (devcon=1)，尝试刷新 AudioSrv 释放句柄并重试移除..." -ForegroundColor Yellow
             try { Restart-Service -Name 'AudioSrv' -Force -ErrorAction SilentlyContinue } catch { }
             Start-Sleep -Milliseconds 900
-            & $devcon remove $hwId 2>&1 | Out-Null
-            $rc = $LASTEXITCODE
+            $rr = Invoke-NativeCapture -Exe $devcon -ArgList @('remove', $hwId)
+            $rc = $rr.Code
         }
         if ($rc -eq 0) {
             Write-Host "  已移除旧设备节点 $hwId"
@@ -139,12 +154,12 @@ function Install-Driver {
     }
 
     Write-Step '创建设备 ROOT\BaiZeWdmDriver'
-    & $devcon install $infPath ROOT\BaiZeWdmDriver
-    if ($LASTEXITCODE -eq 1) {
+    $dr = Invoke-NativeCapture -Exe $devcon -ArgList @('install', $infPath, 'ROOT\BaiZeWdmDriver')
+    if ($dr.Code -eq 1) {
         Write-Host '  [注意] devcon 返回 1：设备已写入，但旧驱动仍被占用，需要重启电脑完成更新。' -ForegroundColor Yellow
         return 2
     }
-    if ($LASTEXITCODE -ne 0) { throw "devcon 创建设备失败 (exit $LASTEXITCODE)" }
+    if ($dr.Code -ne 0) { throw "devcon 创建设备失败 (exit $($dr.Code))" }
     Write-Host '  设备已创建'
     if ($needReboot) { return 2 }
     return 0
@@ -161,30 +176,122 @@ function Invoke-Renamer {
     }
 }
 
+function Test-LocalAdminAccount([string]$User) {
+    try {
+        $sid = (New-Object System.Security.Principal.NTAccount($User)).Translate(
+            [System.Security.Principal.SecurityIdentifier]).Value
+        if ($sid -eq 'S-1-5-18') { return $true }
+        $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop)
+        foreach ($m in $members) {
+            if ($m.SID.Value -eq $sid) { return $true }
+        }
+        return $false
+    } catch { return $false }
+}
+
+function Get-InteractiveTaskUser {
+    $u = $null
+    try {
+        $mySession = (Get-Process -Id $PID).SessionId
+        $all = @(Get-Process -Name explorer -ErrorAction SilentlyContinue |
+                 Where-Object { $_.SessionId -ne 0 } | Sort-Object SessionId)
+        # R-7: prefer the explorer in our own session (the active interactive
+        # session); fall back to the smallest non-0 session.
+        $explorers = @($all | Where-Object { $_.SessionId -eq $mySession })
+        if ($explorers.Count -eq 0) { $explorers = $all }
+        foreach ($ep in $explorers) {
+            $ow = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ep.Id) -ErrorAction SilentlyContinue |
+                  Invoke-CimMethod -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($ow -and $ow.User) {
+                if ($ow.Domain) { $u = "{0}\{1}" -f $ow.Domain, $ow.User } else { $u = [string]$ow.User }
+                if ($u) { break }
+            }
+        }
+    } catch { }
+    if (-not $u) {
+        try { $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName } catch { }
+    }
+    if (-not $u) { $u = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME } }
+    return $u
+}
+
 function Register-PostRebootFormat {
     Write-Step ("登记重启后自动应用默认格式 ({0}bit / {1}Hz)" -f $Bits, $Rate)
     if (-not (Test-Path $formatPs)) { return }
     $psExe = Join-Path $sysDir 'WindowsPowerShell\v1.0\powershell.exe'
-    $cmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$formatPs`" -Rate $Rate -Bits $Bits -Only All -WaitForEndpoints 25 -NoPause"
-    $runOnceKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
-    if (Test-Path $runOnceKey) {
-        Set-ItemProperty -Path $runOnceKey -Name 'BaiZeSetDefaultFormat' -Value $cmd -Type String -ErrorAction SilentlyContinue
-        Write-Host '  已写入 RunOnce，重启登录后将自动应用默认格式'
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Rate {1} -Bits {2} -Only All -WaitForEndpoints 25 -NoPause -DeleteTask BaiZeSetDefaultFormat' -f $formatPs, $Rate, $Bits
+    $cmd = "`"$psExe`" $argLine"
+    $registered = $false
+    try {
+        $taskUser = Get-InteractiveTaskUser
+        $action    = New-ScheduledTaskAction -Execute $psExe -Argument $argLine
+        $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $taskUser
+        # R-3: a standard user's "Highest" token is still a filtered standard
+        # token; run the one-shot task as SYSTEM when the interactive user is not
+        # a local administrator (HKLM/MMDevices and AudioSrv need admin rights).
+        if (-not (Test-LocalAdminAccount -User $taskUser)) {
+            $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $principalText = "SYSTEM（交互用户 $taskUser 非管理员）"
+        } else {
+            $principal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Highest
+            $principalText = "$taskUser（最高权限）"
+        }
+        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 3) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName 'BaiZeSetDefaultFormat' -Action $action -Trigger $trigger `
+                               -Principal $principal -Settings $settings `
+                               -Description 'Apply BaiZe endpoint default format once after reboot/logon.' `
+                               -Force -ErrorAction Stop | Out-Null
+        $registered = $true
+        Write-Host "  已注册一次登录计划任务 BaiZeSetDefaultFormat（$principalText）"
+    } catch {
+        Write-Host ("  [警告] 计划任务注册失败：{0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+    if (-not $registered) {
+        # Fallback: RunOnce (works for administrator logons that get the full token).
+        $runOnceKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+        if (Test-Path $runOnceKey) {
+            Set-ItemProperty -Path $runOnceKey -Name 'BaiZeSetDefaultFormat' -Value $cmd -Type String -ErrorAction SilentlyContinue
+            Write-Host '  已回退写入 RunOnce，重启登录后将自动应用默认格式'
+        }
     }
 }
 
 function Clear-PostRebootFormat {
     Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'BaiZeSetDefaultFormat' -ErrorAction SilentlyContinue
+    try {
+        if (Get-ScheduledTask -TaskName 'BaiZeSetDefaultFormat' -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName 'BaiZeSetDefaultFormat' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } catch { }
 }
 
 function Wait-BaizeEndpoints {
     Write-Step '等待 Windows 音频端点就绪 (最多 15 秒)'
     $deadline = (Get-Date).AddSeconds(15)
+    $ifaceKey = '{233164c8-1b2c-4c7d-bc68-b671687a2567},1'
     while ((Get-Date) -lt $deadline) {
-        $eps = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FriendlyName -like '*BaiZe*' })
-        if ($eps.Count -ge 8) {
-            Write-Host ("  已就绪 {0} 个端点" -f $eps.Count)
+        # Match by endpoint interface path (waveplayN / wavemicN), not by name:
+        # the user may have renamed the endpoints, and phantom PnP nodes must not
+        # be counted.
+        $ready = 0
+        foreach ($kind in @('Render', 'Capture')) {
+            $base = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$kind"
+            if (-not (Test-Path $base)) { continue }
+            foreach ($dev in Get-ChildItem $base -ErrorAction SilentlyContinue) {
+                $state = 0
+                try { $state = [int](Get-ItemProperty -Path $dev.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState } catch { }
+                if ($state -ne 1) { continue }
+                $pv = Get-ItemProperty -Path (Join-Path $dev.PSPath 'Properties') -ErrorAction SilentlyContinue
+                if ($null -eq $pv) { continue }
+                $iface = $null
+                foreach ($pr in $pv.PSObject.Properties) {
+                    if ($pr.Name -eq $ifaceKey) { $iface = [string]$pr.Value; break }
+                }
+                if ($iface -match '(?i)wave(play|mic)[1-4]') { $ready++ }
+            }
+        }
+        if ($ready -ge 8) {
+            Write-Host ("  已就绪 {0} 个端点" -f $ready)
             return
         }
         Start-Sleep -Milliseconds 500
@@ -204,7 +311,9 @@ function Invoke-DefaultFormat {
 
 function Get-BaizeDeviceState {
     try {
-        return Get-PnpDevice -FriendlyName 'BaiZe*' -ErrorAction SilentlyContinue |
+        # P0-10: -PresentOnly is required -- otherwise a phantom node with
+        # Status='Unknown' matches 'BaiZe*' and the installer returns exit 2.
+        return Get-PnpDevice -FriendlyName 'BaiZe*' -PresentOnly -ErrorAction SilentlyContinue |
                Where-Object { $_.Class -eq 'MEDIA' -or $_.FriendlyName -match 'WDM Driver' } |
                Select-Object -First 1
     } catch { return $null }

@@ -23,7 +23,8 @@ Abstract:
 CMiniportTopologyVirtualAudioDriver::CMiniportTopologyVirtualAudioDriver
 (
     _In_        PCFILTER_DESCRIPTOR    *FilterDesc,
-    _In_        USHORT                  DeviceMaxChannels
+    _In_        USHORT                  DeviceMaxChannels,
+    _In_        eDeviceType             DeviceType
 )
 /*++
 
@@ -55,6 +56,7 @@ Return Value:
     
     ASSERT(DeviceMaxChannels > 0);
     m_DeviceMaxChannels = DeviceMaxChannels;
+    m_DeviceType = DeviceType;
 } // CMiniportTopologyVirtualAudioDriver
 
 CMiniportTopologyVirtualAudioDriver::~CMiniportTopologyVirtualAudioDriver
@@ -278,14 +280,16 @@ Return Value:
             ntStatus = PropertyHandler_Volume(
                                 m_AdapterCommon,
                                 PropertyRequest,
-                                m_DeviceMaxChannels);
+                                m_DeviceMaxChannels,
+                                m_DeviceType);
             break;
         
         case KSPROPERTY_AUDIO_MUTE:
             ntStatus = PropertyHandler_Mute(
                                 m_AdapterCommon,
                                 PropertyRequest,
-                                m_DeviceMaxChannels);
+                                m_DeviceMaxChannels,
+                                m_DeviceType);
             break;
 
         case KSPROPERTY_AUDIO_PEAKMETER2:

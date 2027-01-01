@@ -405,8 +405,13 @@ UpdateCheckOutcome BaiZeUpdater::checkManifestSync(const juce::String& url,
         out.hasPluginUpdate = true;
 
     out.ok = true;
-    if (out.hasControlUpdate || out.hasDriverUpdate || out.hasPluginUpdate)
+    // P1-3.3: only control/driver updates have a download URL in the UI; a
+    // plugin-only update must not claim "can download update" while the button
+    // stays disabled.
+    if (out.hasControlUpdate || out.hasDriverUpdate)
         out.statusMessage = BzUi::C("\xe5\x8f\x91\xe7\x8e\xb0\xe6\x96\xb0\xe7\x89\x88\xe6\x9c\xac\xef\xbc\x8c\xe5\x8f\xaf\xe4\xb8\x8b\xe8\xbd\xbd\xe6\x9b\xb4\xe6\x96\xb0"); // "发现新版本，可下载更新"
+    else if (out.hasPluginUpdate)
+        out.statusMessage = BzUi::C("\xe6\x8f\x92\xe4\xbb\xb6\xe6\x9c\x89\xe6\x96\xb0\xe7\x89\x88\xe6\x9c\xac\xef\xbc\x8c\xe8\xaf\xb7\xe9\x80\x9a\xe8\xbf\x87\xe5\xae\x8c\xe6\x95\xb4\xe5\xae\x89\xe8\xa3\x85\xe5\x8c\x85\xe6\x9b\xb4\xe6\x96\xb0"); // 插件有新版本，请通过完整安装包更新
     else
         out.statusMessage = BzUi::C("\xe5\xbd\x93\xe5\x89\x8d\xe5\xb7\xb2\xe6\x98\xaf\xe6\x9c\x80\xe6\x96\xb0\xe7\x89\x88\xe6\x9c\xac"); // "当前已是最新版本"
 
@@ -480,7 +485,13 @@ bool BaiZeUpdater::launchDownloadedUpdate(const juce::File& downloadedFile,
         const juce::String psScript =
             "$p=Get-Process -Id " + juce::String((uint64_t)pid) + " -ErrorAction SilentlyContinue;"
             "if($p){try{$p.WaitForExit(15000)|Out-Null}catch{}};"
-            "for($i=0;$i -lt 10;$i++){try{Move-Item -LiteralPath '" + src + "' -Destination '" + dst + "' -Force -ErrorAction Stop;break}catch{Start-Sleep -Milliseconds 300}};"
+            "$moved=$false;"
+            "for($i=0;$i -lt 10;$i++){try{Move-Item -LiteralPath '" + src + "' -Destination '" + dst + "' -Force -ErrorAction Stop;$moved=$true;break}catch{Start-Sleep -Milliseconds 300}};"
+            "if(-not $moved){exit 1};"
+            // P1-3.3: the .new file was downloaded into %TEMP% (weak inherited
+            // ACL); reset it to the destination directory's inherited security
+            // before launching it.
+            "try{& icacls.exe '" + dst + "' /reset /Q | Out-Null}catch{};"
             "Start-Process -FilePath '" + dst + "'";
         const juce::String encoded = juce::Base64::toBase64(
             psScript.toWideCharPointer(),

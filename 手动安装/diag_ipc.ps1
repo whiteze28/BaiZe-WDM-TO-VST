@@ -61,9 +61,19 @@ Say "      build 19 (v1.2.8) 81752 字节 45F1C433D6BD5E68
       build 37 (v1.2.25) 80216 字节 A0DB6DED0BC9A3FC
       build 38 (v1.2.27) 80728 字节 F003F65536805AB4
       build 39 (v1.2.32) 78680 字节 6090BD7A6BA22E71   (旧 VirtualAudioDriver)
-      build 40 (v1.2.34) 78680 字节 C8607BB930A51323   (BaiZeWdmDriver 初版，IpcStatus 写旧键)
-      build 41 (v1.2.35) 78680 字节 BCCC467BACC0A6AC   <-- 当前 BaiZeWdmDriver ("BaiZe WDM Driver")
-      (build 24 起: 共享内存由插件创建, 驱动去打开 => 跑自检前请先加载一次插件!)"
+      build 40 (v1.2.34) 78680 字节 C8607BB930A51323
+      build 41 (v1.2.35) 78680 字节 BCCC467BACC0A6AC
+      build 50 (v1.2.38) 84352 字节 BDA6E1E944A25A0C
+      build 51          88992 字节 5F3BC52D15A53176
+      build 52          89504 字节 AEF5D8C0EF0E912B
+      build 53          89504 字节 0F9009760F60351B
+      build 54          89504 字节 015CE89A1D17BC5D
+      build 55          91080 字节 6ADC9838D033D8E0
+      build 56          91080 字节 87E497B5A2055768
+      build 57          91080 字节 40741D51369D00B9
+      build 58          91592 字节 961950DD290C9007
+      build 61          93640 字节 975980307EEF8623   <-- 当前基线 (二次审查 R-1~R-7 修复)"
+Say "      (build 24 起: 共享内存由插件创建, 驱动去打开 => 跑自检前请先加载一次插件!)"
 Say ""
 $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
 if ($boot) { Say ("    系统上次启动: {0}" -f $boot) }
@@ -187,6 +197,7 @@ $mmKey   = '{f19f064d-082c-4e27-bc73-688e3386f188},0'   # PKEY_AudioEngine_Devic
 $oemKey  = '{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},3'   # PKEY_AudioEngine_OEMFormat
 $ctrlKey = '{b3f8fa53-0004-438e-9003-51a46e139bfc},6'   # Controller FriendlyName ("BaiZe WDM Driver")
 $descKey = '{a45c254e-df1c-4efd-8020-67d146a850e0},2'   # PKEY_Device_DeviceDesc ("网易云" / "BaiZe Mic N")
+$ifaceKey = '{233164c8-1b2c-4c7d-bc68-b671687a2567},1'  # PKEY_Endpoint_InterfacePath (waveplayN/wavemicN)
 $fmtRows = 0
 foreach ($kind in @('Render', 'Capture')) {
     $base = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$kind"
@@ -196,14 +207,16 @@ foreach ($kind in @('Render', 'Capture')) {
         if (-not (Test-Path $props)) { continue }
         $pv = Get-ItemProperty -Path $props -ErrorAction SilentlyContinue
         if (-not $pv) { continue }
-        $ctrl = $null; $desc = $null; $blob = $null; $oem = $null
+        $ctrl = $null; $desc = $null; $blob = $null; $oem = $null; $iface = $null
         foreach ($pr in $pv.PSObject.Properties) {
-            if ($pr.Name -eq $ctrlKey) { $ctrl = $pr.Value }
-            if ($pr.Name -eq $descKey) { $desc = $pr.Value }
-            if ($pr.Name -eq $mmKey)   { $blob = $pr.Value }
-            if ($pr.Name -eq $oemKey)  { $oem  = $pr.Value }
+            if ($pr.Name -eq $ctrlKey)  { $ctrl = $pr.Value }
+            if ($pr.Name -eq $descKey)  { $desc = $pr.Value }
+            if ($pr.Name -eq $mmKey)    { $blob = $pr.Value }
+            if ($pr.Name -eq $oemKey)   { $oem  = $pr.Value }
+            if ($pr.Name -eq $ifaceKey) { $iface = [string]$pr.Value }
         }
-        if ("$ctrl $desc" -notlike '*BaiZe*') { continue }
+        # Match by interface path (waveplay/wavemic) so renamed endpoints are found too.
+        if (("$ctrl $desc" -notlike '*BaiZe*') -and ($iface -notmatch '(?i)wave(play|mic)[1-4]')) { continue }
         $label = if ($desc) { [string]$desc } else { [string]$ctrl }
         $raw = if ($blob -is [byte[]] -and $blob.Length -ge 18) { $blob }
                elseif ($oem -is [byte[]] -and $oem.Length -ge 18) { $oem }
@@ -213,6 +226,10 @@ foreach ($kind in @('Render', 'Capture')) {
             $ch   = [BitConverter]::ToUInt16($raw, 2)
             $rate = [BitConverter]::ToUInt32($raw, 4)
             $bits = [BitConverter]::ToUInt16($raw, 14)
+            if ($tag -eq 0xFFFE -and $raw.Length -ge 24) {
+                $valid = [BitConverter]::ToUInt16($raw, 18)
+                if ($valid -gt 0 -and $valid -le $bits) { $bits = $valid }
+            }
             $mask = if ($tag -eq 0xFFFE -and $raw.Length -ge 24) { [BitConverter]::ToUInt32($raw, 20) } else { 0 }
             Say ("    {0,-7} {1,-26} {2,6} Hz / {3,2} bit / {4} ch  tag=0x{5:X4} mask=0x{6:X8}" -f $kind, $label, $rate, $bits, $ch, $tag, $mask)
             $fmtRows++
@@ -223,7 +240,7 @@ foreach ($kind in @('Render', 'Capture')) {
     }
 }
 if ($fmtRows -eq 0) { Say "    （没读到 BaiZe 端点 —— 设备没装或 MMDevices 里还没登记）" }
-else { Say "    对照: 驱动接受 44100/48000/88200/96000/176400/192000 Hz, 24bit, 2ch" }
+else { Say "    对照: 驱动接受 44100/48000/88200/96000/176400/192000 Hz, 24/32bit PCM, 2ch" }
 
 # ---------------------------------------------------------------- 4) 插件日志
 Say ""

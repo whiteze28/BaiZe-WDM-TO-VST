@@ -70,6 +70,11 @@ for ($i = 1; $i -lt $lines.Count; $i++) {
 }
 
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'BaiZeSetDefaultFormat' -ErrorAction SilentlyContinue
+try {
+    if (Get-ScheduledTask -TaskName 'BaiZeSetDefaultFormat' -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName 'BaiZeSetDefaultFormat' -Confirm:$false -ErrorAction SilentlyContinue
+    }
+} catch { }
 
 # Clean up endpoint renamer task, Startup legacy copy, and ProgramData copies.
 $t = Get-ScheduledTask -TaskName 'BaiZeEndpointRenamer' -ErrorAction SilentlyContinue

@@ -189,11 +189,14 @@ if ($KeepRenamer) {
         OK '已移除启动文件夹里的 BaiZeEndpointRenamer.exe'
     } else { Info '启动文件夹里没有改名程序' }
     if (-not $DryRun) {
-        $t = Get-ScheduledTask -TaskName 'BaiZeEndpointRenamer' -ErrorAction SilentlyContinue
-        if ($t) {
-            Unregister-ScheduledTask -TaskName 'BaiZeEndpointRenamer' -Confirm:$false -ErrorAction SilentlyContinue
-            OK '已删除计划任务 BaiZeEndpointRenamer'
-        } else { Info '没有 BaiZeEndpointRenamer 计划任务' }
+        Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name 'BaiZeSetDefaultFormat' -ErrorAction SilentlyContinue
+        foreach ($tn in @('BaiZeEndpointRenamer', 'BaiZeSetDefaultFormat')) {
+            $t = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+            if ($t) {
+                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                OK ("已删除计划任务 {0}" -f $tn)
+            } else { Info ("没有 {0} 计划任务" -f $tn) }
+        }
         # 计划任务指向 %ProgramData%\BaiZeAudio\BaizeEndpointRenamer.exe（提权副本）
         $pdDir = Join-Path $env:ProgramData 'BaiZeAudio'
         if (Test-Path $pdDir) {

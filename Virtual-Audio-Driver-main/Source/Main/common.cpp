@@ -313,7 +313,12 @@ class CAdapterCommon :
         // allocated from non-paged pool).
         //
         volatile LONG           m_CaptureGainQ16[VIRTUAL_CABLE_COUNT][2]; // Q16, 65536 = 0 dB
-        volatile LONG           m_CaptureMute[VIRTUAL_CABLE_COUNT];       // 0 = unmuted
+        volatile LONG           m_CaptureMute[VIRTUAL_CABLE_COUNT][2];    // per channel; 0 = unmuted
+        // P1-1.5: per-endpoint mixer store (indexed by eDeviceType, topology node,
+        // channel) so changing one endpoint's volume/mute never overwrites the
+        // readback of the other seven endpoints.
+        volatile LONG           m_MixerVolume[eMaxDeviceType][MAX_TOPOLOGY_NODES][2];
+        volatile LONG           m_MixerMute[eMaxDeviceType][MAX_TOPOLOGY_NODES][2];
         // build 55: count of capture streams currently in KSSTATE_RUN per Mic
         // cable (see AddMicCaptureRef / IsMicCaptureActive).
         volatile LONG           m_MicCaptureCount[VIRTUAL_CABLE_COUNT];
@@ -455,12 +460,14 @@ class CAdapterCommon :
 
         STDMETHODIMP_(BOOL)     MixerMuteRead
         (
+            _In_  eDeviceType     DeviceType,
             _In_  ULONG           Index,
             _In_  ULONG           Channel
         );
 
         STDMETHODIMP_(void)     MixerMuteWrite
         (
+            _In_  eDeviceType     DeviceType,
             _In_  ULONG           Index,
             _In_  ULONG           Channel,
             _In_  BOOL            Value
@@ -477,12 +484,14 @@ class CAdapterCommon :
 
         STDMETHODIMP_(LONG)     MixerVolumeRead
         ( 
+            _In_  eDeviceType     DeviceType,
             _In_  ULONG           Index,
             _In_  ULONG           Channel
         );
 
         STDMETHODIMP_(void)     MixerVolumeWrite
         ( 
+            _In_  eDeviceType     DeviceType,
             _In_  ULONG           Index,
             _In_  ULONG           Channel,
             _In_  LONG            Value 
@@ -815,6 +824,30 @@ VdQuerySectionMaximumSize(
     {
         return 0;
     }
+#ifndef SEC_FILE
+#define SEC_FILE     0x00800000UL
+#endif
+#ifndef SEC_IMAGE
+#define SEC_IMAGE    0x01000000UL
+#endif
+#ifndef SEC_RESERVE
+#define SEC_RESERVE  0x04000000UL
+#endif
+#ifndef SEC_COMMIT
+#define SEC_COMMIT   0x08000000UL
+#endif
+    // P0-1: only accept a pagefile-backed, fully committed section.  A
+    // SEC_RESERVE section (uncommitted pages), an image section or a file
+    // mapping can raise STATUS_IN_PAGE_ERROR / access violations in the system
+    // thread when dereferenced directly (BSOD 0x7E).  Reject them here before
+    // VdMapSectionIntoSystemProcess maps the view.
+    const ULONG attrs = (ULONG)info.AllocationAttributes.QuadPart;
+    if ((attrs & SEC_COMMIT) == 0 ||
+        (attrs & (SEC_IMAGE | SEC_FILE | SEC_RESERVE)) != 0)
+    {
+        DPF(D_ERROR, ("VdQuerySectionMaximumSize: refusing section attrs=0x%lx", attrs));
+        return 0;
+    }
     return (ULONGLONG)info.MaximumSize.QuadPart;
 }
 
@@ -914,6 +947,12 @@ VdUnmapSectionFromSystemProcess(
         ZwUnmapViewOfSection(NtCurrentProcess(), Base);
     }
 }
+
+// P0-1 forward declarations: SEH-protected shared-mapping helpers (defined
+// below in the non-paged code segment next to VdIpcCopy).
+static BOOLEAN VdIpcTryCopy(_Out_writes_bytes_(Len) PVOID Dst, _In_reads_bytes_(Len) const VOID* Src, _In_ SIZE_T Len);
+static BOOLEAN VdIpcTryReadUlong(_In_ const volatile ULONG* Src, _Out_ ULONG* Dst);
+static BOOLEAN VdIpcTryReadLong64(_In_ const volatile LONGLONG* Src, _Out_ LONGLONG* Dst);
 
 //=============================================================================
 // Prepare one bridge: bind it to its kernel ring and allocate the copy scratch.
@@ -1108,10 +1147,15 @@ VdIpcSelectSection(
 
         const VD_SHARED_RING* hdr = (const VD_SHARED_RING*)base;
         ULONG magic = 0, version = 0, subFormat = 0, flags = 0;
-        RtlCopyMemory(&magic, (const VOID*)&hdr->Magic, sizeof(magic));
-        RtlCopyMemory(&version, (const VOID*)&hdr->Version, sizeof(version));
-        RtlCopyMemory(&subFormat, (const VOID*)&hdr->SubFormat, sizeof(subFormat));
-        RtlCopyMemory(&flags, (const VOID*)&hdr->Flags, sizeof(flags));
+        if (!VdIpcTryReadUlong(&hdr->Magic, &magic) ||
+            !VdIpcTryReadUlong(&hdr->Version, &version) ||
+            !VdIpcTryReadUlong(&hdr->SubFormat, &subFormat) ||
+            !VdIpcTryReadUlong(&hdr->Flags, &flags))
+        {
+            VdUnmapSectionFromSystemProcess(base);
+            ZwClose(h);
+            continue;
+        }
 
         ULONG kind = 0;
         ULONG ownerSession = 0;
@@ -1133,9 +1177,14 @@ VdIpcSelectSection(
                 KeMemoryBarrier();
                 ULONG sessionField = 0, pidField = 0;
                 LONGLONG claimTicks = 0;
-                RtlCopyMemory(&sessionField, (const VOID*)&hdr->SampleRate, sizeof(sessionField));
-                RtlCopyMemory(&pidField, (const VOID*)&hdr->Channels, sizeof(pidField));
-                RtlCopyMemory(&claimTicks, (const VOID*)&hdr->WritePos, sizeof(claimTicks));
+                if (!VdIpcTryReadUlong(&hdr->SampleRate, &sessionField) ||
+                    !VdIpcTryReadUlong(&hdr->Channels, &pidField) ||
+                    !VdIpcTryReadLong64(&hdr->WritePos, &claimTicks))
+                {
+                    VdUnmapSectionFromSystemProcess(base);
+                    ZwClose(h);
+                    continue;
+                }
                 if (sessionField == 0 || sessionField > VD_IPC_SESSION_DIR_COUNT ||
                     pidField == 0 || claimTicks <= 0 ||
                     (candSession != 0 && sessionField != candSession))
@@ -1407,7 +1456,11 @@ VdIpcMapBridge(
     // build 30 note: reading the magic used to be a raw unaligned ULONG load of
     // attacker-influenced shared memory.  Copy it into a local instead.
     ULONG magic = 0;
-    RtlCopyMemory(&magic, &b->Shared->Magic, sizeof(magic));
+    if (!VdIpcTryReadUlong(&b->Shared->Magic, &magic))
+    {
+        VdIpcDropSection(b);
+        return STATUS_INVALID_ADDRESS;
+    }
 
     if (magic != VD_SHARED_MAGIC)
     {
@@ -1420,7 +1473,11 @@ VdIpcMapBridge(
         if (magic == VD_SHARED_CLAIM_MAGIC)
         {
             ULONG sub = 0;
-            RtlCopyMemory(&sub, &b->Shared->SubFormat, sizeof(sub));
+            if (!VdIpcTryReadUlong(&b->Shared->SubFormat, &sub))
+            {
+                VdIpcDropSection(b);
+                return STATUS_INVALID_ADDRESS;
+            }
             if (sub != VD_SHARED_CLAIM_READY ||
                 InterlockedCompareExchange((volatile LONG*)&b->Shared->Magic,
                                            (LONG)VD_SHARED_INIT_MAGIC,
@@ -1595,6 +1652,65 @@ VdIpcCleanupBridge(
 // Requires the bridge to be mapped, because VdIpcMapBridge is what forces
 // Shared->RingSize to the driver's own value and rejects a bad one.
 #pragma code_seg()
+
+// P0-1: shared-mapping accesses run inside SEH so a paged-out / invalid page in
+// a user-created section can never fault the system thread (BSOD 0x7E).  These
+// helpers must stay plain POD (no object unwinding) so __try is legal in WDK C++.
+static
+BOOLEAN
+VdIpcTryCopy(
+    _Out_writes_bytes_(Len) PVOID       Dst,
+    _In_reads_bytes_(Len)   const VOID* Src,
+    _In_                    SIZE_T      Len
+    )
+{
+    __try
+    {
+        RtlCopyMemory(Dst, Src, Len);
+        return TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return FALSE;
+    }
+}
+
+static
+BOOLEAN
+VdIpcTryReadUlong(
+    _In_  const volatile ULONG* Src,
+    _Out_ ULONG*                Dst
+    )
+{
+    __try
+    {
+        *Dst = *Src;
+        return TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return FALSE;
+    }
+}
+
+static
+BOOLEAN
+VdIpcTryReadLong64(
+    _In_  const volatile LONGLONG* Src,
+    _Out_ LONGLONG*                Dst
+    )
+{
+    __try
+    {
+        *Dst = *Src;
+        return TRUE;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return FALSE;
+    }
+}
+
 static
 ULONGLONG
 VdIpcValidRingSize(
@@ -1606,12 +1722,13 @@ VdIpcValidRingSize(
         return 0;
     }
 
-    const ULONGLONG size = (ULONGLONG)b->Shared->RingSize;
+    // P0-2: use the kernel-owned ring size, never the user-writable shared
+    // header field (it can be changed concurrently between check and copy).
+    // VdIpcMapBridge already overwrites Shared->RingSize with this same value.
+    const ULONGLONG size = (ULONGLONG)b->Ring->RingSize();
 
-    // power of two, non-zero, and never larger than the driver's real ring
-    if (size == 0 ||
-        (size & (size - 1)) != 0 ||
-        size > (ULONGLONG)b->Ring->RingSize())
+    // power of two and non-zero
+    if (size == 0 || (size & (size - 1)) != 0)
     {
         return 0;
     }
@@ -1656,12 +1773,35 @@ VdIpcPos64(
     )
 {
     LONGLONG v = 0;
-    RtlCopyMemory(&v, (const VOID*)p, sizeof(v));
+    // R-4: SEH-protected read (returns 0 on a faulting shared page).
+    if (!VdIpcTryReadLong64(p, &v))
+    {
+        return 0;
+    }
     return v;
 }
 
+static
+ULONG
+VdIpcReadFlags(
+    _In_ const VD_IPC_BRIDGE* b
+    )
+{
+    ULONG flags = 0;
+    if (b == NULL || b->Shared == NULL)
+    {
+        return 0;
+    }
+    if (!VdIpcTryReadUlong(&b->Shared->Flags, &flags))
+    {
+        return 0;
+    }
+    return flags;
+}
+
+static
 VOID
-VdIpcCopy(
+VdIpcCopyImpl(
     _Inout_ VD_IPC_BRIDGE* b,
     _In_    BOOLEAN        micCaptureActive
 )
@@ -1845,10 +1985,12 @@ VdIpcCopy(
         b->LastReadCopied = TRUE;
 
         const ULONG first = min(bytes, firstPart);
-        RtlCopyMemory(b->Mirror + mirrorOff, b->Scratch, first);
-        if (first < bytes)
+        if (!VdIpcTryCopy(b->Mirror + mirrorOff, b->Scratch, first) ||
+            (first < bytes && !VdIpcTryCopy(b->Mirror, b->Scratch + first, bytes - first)))
         {
-            RtlCopyMemory(b->Mirror, b->Scratch + first, bytes - first);
+            VdIpcDropSection(b);
+            b->LastReadCopied = FALSE;
+            return;
         }
         InterlockedExchangeAdd64(&b->Shared->WritePos, (LONGLONG)bytes);
     }
@@ -1928,10 +2070,11 @@ VdIpcCopy(
         // mirror -> scratch: no kernel lock needed (the mirror is pageable
         // shared memory owned by the bridge thread's process view).
         const ULONG first = (ULONG)min((ULONGLONG)bytes, firstPart);
-        RtlCopyMemory(b->Scratch, b->Mirror + mOff, first);
-        if (first < bytes)
+        if (!VdIpcTryCopy(b->Scratch, b->Mirror + mOff, first) ||
+            (first < bytes && !VdIpcTryCopy(b->Scratch + first, b->Mirror, bytes - first)))
         {
-            RtlCopyMemory(b->Scratch + first, b->Mirror, bytes - first);
+            VdIpcDropSection(b);
+            return;
         }
 
         // scratch -> ring: Ring::Write() takes the ring spinlock itself, so the
@@ -1939,6 +2082,30 @@ VdIpcCopy(
         // range was already snapshotted above.
         b->Ring->Write(b->Scratch, bytes);
         InterlockedExchangeAdd64(&b->Shared->ReadPos, (LONGLONG)bytes);
+    }
+}
+
+// R-4: every shared-header dereference inside VdIpcCopy is covered by one SEH
+// frame; on an access violation / in-page error the bridge is dropped safely.
+VOID
+VdIpcCopy(
+    _Inout_ VD_IPC_BRIDGE* b,
+    _In_    BOOLEAN        micCaptureActive
+    )
+{
+    if (b == NULL)
+    {
+        return;
+    }
+    __try
+    {
+        VdIpcCopyImpl(b, micCaptureActive);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        b->LastReadCopied = FALSE;
+        b->LastDir = 0;
+        VdIpcDropSection(b);
     }
 }
 
@@ -2015,21 +2182,28 @@ VdIpcPublishCushionBits(
         return;
     }
     const ULONG enc = (CushionMs / 10UL) & 0xFUL;
-    volatile LONG* pFlags = (volatile LONG*)&b->Shared->Flags;
-    LONG cur = *pFlags;
-    for (;;)
+    __try
     {
-        const LONG next = (LONG)(((ULONG)cur & ~VD_IPC_FLAG_CUSHION_MASK) |
-                                 (enc << VD_IPC_FLAG_CUSHION_SHIFT));
-        if (next == cur)
+        volatile LONG* pFlags = (volatile LONG*)&b->Shared->Flags;
+        LONG cur = *pFlags;
+        for (;;)
         {
-            return;
+            const LONG next = (LONG)(((ULONG)cur & ~VD_IPC_FLAG_CUSHION_MASK) |
+                                     (enc << VD_IPC_FLAG_CUSHION_SHIFT));
+            if (next == cur)
+            {
+                return;
+            }
+            if (InterlockedCompareExchange(pFlags, next, cur) == cur)
+            {
+                return;
+            }
+            cur = *pFlags;
         }
-        if (InterlockedCompareExchange(pFlags, next, cur) == cur)
-        {
-            return;
-        }
-        cur = *pFlags;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        VdIpcDropSection(b);
     }
 }
 
@@ -2083,7 +2257,8 @@ VdIpcThreadProc(
             {
                 continue;
             }
-            const ULONG dir = b->Shared->Flags & VD_IPC_DIR_MASK;
+            const ULONG flagsNow = VdIpcReadFlags(b);
+            const ULONG dir = flagsNow & VD_IPC_DIR_MASK;
             if (dir == VD_IPC_DIR_NONE)
             {
                 if (b->LastActiveMs == 0)
@@ -2096,7 +2271,7 @@ VdIpcThreadProc(
             // retry round can hand the cable to another session after 3 s idle.
             b->LastActiveMs = loopNowMs;
             anyDir = TRUE;
-            if (dir != b->LastDir || (b->Shared->Flags & VD_IPC_FLAG_RESET_REQUEST) != 0)
+            if (dir != b->LastDir || (flagsNow & VD_IPC_FLAG_RESET_REQUEST) != 0)
             {
                 anyTraffic = TRUE;
                 break;
@@ -2124,8 +2299,13 @@ VdIpcThreadProc(
         {
             idleMs = 0;
         }
-        const ULONG stepMs = !anyDir ? VD_IPC_IDLE_MS
-                                     : ((idleMs < 1000ULL) ? VD_IPC_COPY_MS : 8UL);
+        // P2.2: when the device is in D3 (sleeping) no audio stream can be
+        // running; drop the IPC thread to the 50 ms idle cadence and skip the
+        // session/rescan probes until the device wakes up again.
+        const BOOLEAN deviceAsleep = (common->m_PowerState != PowerDeviceD0);
+        const ULONG stepMs = deviceAsleep ? VD_IPC_IDLE_MS
+                             : (!anyDir ? VD_IPC_IDLE_MS
+                                        : ((idleMs < 1000ULL) ? VD_IPC_COPY_MS : 8UL));
         delay.QuadPart = -10000LL * (LONGLONG)stepMs;
 
         // build 52: on Win10 2004+ KeWaitForSingleObject relative timeouts are
@@ -2229,7 +2409,10 @@ VdIpcThreadProc(
         // and idle-owner handoff probes are throttled to 2 s per bridge;
         // this avoids rescanning all 16 session directories every 400 ms.
         openRetryMs += elapsedMs;
-        const ULONG retryPeriodMs = anyDir ? 400 : 1500;
+        // P2.2: keep the normal bridge-open/format retry cadence even while the
+        // device is in D3 (a plugin may attach at any time; delaying this by a
+        // minute made the new bridge look permanently missing).
+        const ULONG retryPeriodMs = anyDir ? 400UL : 1500UL;
         if (openRetryMs >= retryPeriodMs)
         {
             openRetryMs = 0;
@@ -2263,7 +2446,7 @@ VdIpcThreadProc(
                         // cable's current owner has been idle (direction NONE)
                         // for >= 3 s, probe the OTHER sessions; a fresh claim or
                         // an actively streaming section there takes over.
-                        const ULONG dirNow = b->Shared->Flags & VD_IPC_DIR_MASK;
+                        const ULONG dirNow = VdIpcReadFlags(b) & VD_IPC_DIR_MASK;
                         if (dirNow != VD_IPC_DIR_NONE)
                         {
                             b->LastActiveMs = nowMs;
@@ -2337,6 +2520,12 @@ VdIpcThreadProc(
                         {
                             needOpen = TRUE;
                         }
+                        else if (common->m_EpFormatValid[i] != 0)
+                        {
+                            // P1-1.2: idle hand-off to another session -> publish
+                            // the real negotiated endpoint format into the new header.
+                            InterlockedOr(&common->m_EpFormatDirtyMask, (LONG)(1UL << i));
+                        }
                     }
                     else if (newSec != NULL)
                     {
@@ -2359,6 +2548,14 @@ VdIpcThreadProc(
                         {
                             b->OpenBackoffMs     = 0;
                             b->NextOpenAttemptMs = 0;
+                            // P1-1.2: a fresh/reconnected section starts with the
+                            // driver's default header format; mark the cached
+                            // endpoint format dirty so PublishEndpointFormat()
+                            // pushes the real running format again.
+                            if (common->m_EpFormatValid[i] != 0)
+                            {
+                                InterlockedOr(&common->m_EpFormatDirtyMask, (LONG)(1UL << i));
+                            }
                         }
                         else if (anyDir)
                         {
@@ -2405,7 +2602,7 @@ VdIpcThreadProc(
             {
                 // Only measure cycles that actually have a declared direction
                 // (idle/no-op calls would otherwise dominate the average).
-                const ULONG dirForStats = b->Shared->Flags & VD_IPC_DIR_MASK;
+                const ULONG dirForStats = VdIpcReadFlags(b) & VD_IPC_DIR_MASK;
                 const ULONGLONG copyStartHns =
                     (dirForStats == VD_IPC_DIR_READ || dirForStats == VD_IPC_DIR_WRITE)
                         ? VdNowHns() : 0;
@@ -2432,7 +2629,7 @@ VdIpcThreadProc(
                 // build 58: keep the plugin-visible Mic cushion in sync with the
                 // ring's adaptive target (only for a Mic bridge in WRITE mode).
                 if (b->Ring != NULL &&
-                    (b->Shared->Flags & VD_IPC_DIR_MASK) == VD_IPC_DIR_WRITE)
+                    (VdIpcReadFlags(b) & VD_IPC_DIR_MASK) == VD_IPC_DIR_WRITE)
                 {
                     VdIpcPublishCushionBits(b, b->Ring->CushionTargetMs());
                 }
@@ -2560,9 +2757,12 @@ Return Value:
                                                  NULL)) &&
             ipcThread != NULL)
         {
-            LARGE_INTEGER waitTimeout;
-            waitTimeout.QuadPart = -10000LL * 3000;   // P2-8: bounded 3 s wait
-            NTSTATUS waitSt = KeWaitForSingleObject(ipcThread, Executive, KernelMode, FALSE, &waitTimeout);
+            // P0-3: wait for the IPC thread to actually exit (no 3 s timeout).
+            // Returning while the thread still runs would let this object and the
+            // driver code be freed underneath it (UAF bugcheck) -- the thread
+            // checks m_IpcStop at least every 50 ms, so this wait is normally
+            // short.  Blocking PnP removal is preferable to a use-after-free.
+            NTSTATUS waitSt = KeWaitForSingleObject(ipcThread, Executive, KernelMode, FALSE, NULL);
             ObDereferenceObject(ipcThread);
             if (waitSt == STATUS_SUCCESS)
             {
@@ -2570,7 +2770,7 @@ Return Value:
             }
             else
             {
-                DPF(D_ERROR, ("~CAdapterCommon: IPC thread wait returned 0x%x -- leaking scratch/bridges safely", waitSt));
+                DPF(D_ERROR, ("~CAdapterCommon: IPC thread wait returned 0x%x", waitSt));
             }
         }
         else
@@ -2782,8 +2982,19 @@ Return Value:
     {
         m_CaptureGainQ16[c][0] = 65536;
         m_CaptureGainQ16[c][1] = 65536;
-        m_CaptureMute[c]       = 0;
+        m_CaptureMute[c][0]    = 0;
+        m_CaptureMute[c][1]    = 0;
         m_MicCaptureCount[c]   = 0;
+    }
+    for (ULONG d = 0; d < eMaxDeviceType; ++d)
+    {
+        for (ULONG n = 0; n < MAX_TOPOLOGY_NODES; ++n)
+        {
+            m_MixerVolume[d][n][0] = 0;
+            m_MixerVolume[d][n][1] = 0;
+            m_MixerMute[d][n][0]   = 0;
+            m_MixerMute[d][n][1]   = 0;
+        }
     }
 
     InitializeListHead(&m_SubdeviceCache);
@@ -3385,6 +3596,7 @@ Return Value:
 STDMETHODIMP_(BOOL)
 CAdapterCommon::MixerMuteRead
 (
+    _In_  eDeviceType         DeviceType,
     _In_  ULONG               Index,
     _In_  ULONG               Channel
 )
@@ -3404,12 +3616,12 @@ Return Value:
 
 --*/
 {
-    if (m_pHW)
+    if (DeviceType >= eMaxDeviceType || Index >= MAX_TOPOLOGY_NODES)
     {
-        return m_pHW->GetMixerMute(Index, Channel);
+        return 0;
     }
-
-    return 0;
+    const ULONG ch = (Channel < 2) ? Channel : 0;
+    return (m_MixerMute[DeviceType][Index][ch] != 0) ? TRUE : FALSE;
 } // MixerMuteRead
 
 //=============================================================================
@@ -3417,6 +3629,7 @@ Return Value:
 STDMETHODIMP_(void)
 CAdapterCommon::MixerMuteWrite
 (
+    _In_  eDeviceType             DeviceType,
     _In_  ULONG                   Index,
     _In_  ULONG                   Channel,
     _In_  BOOL                    Value
@@ -3439,9 +3652,19 @@ Return Value:
 
 --*/
 {
-    if (m_pHW)
+    if (DeviceType >= eMaxDeviceType || Index >= MAX_TOPOLOGY_NODES)
     {
-        m_pHW->SetMixerMute(Index, Channel, Value);
+        return;
+    }
+    const LONG v = Value ? 1 : 0;
+    if (Channel == ALL_CHANNELS_ID || Channel >= 2)
+    {
+        m_MixerMute[DeviceType][Index][0] = v;
+        m_MixerMute[DeviceType][Index][1] = v;
+    }
+    else
+    {
+        m_MixerMute[DeviceType][Index][Channel] = v;
     }
 } // MixerMuteWrite
 
@@ -3511,6 +3734,7 @@ Return Value:
 STDMETHODIMP_(LONG)
 CAdapterCommon::MixerVolumeRead
 ( 
+    _In_  eDeviceType             DeviceType,
     _In_  ULONG                   Index,
     _In_  ULONG                   Channel
 )
@@ -3532,12 +3756,12 @@ Return Value:
 
 --*/
 {
-    if (m_pHW)
+    if (DeviceType >= eMaxDeviceType || Index >= MAX_TOPOLOGY_NODES)
     {
-        return m_pHW->GetMixerVolume(Index, Channel);
+        return 0;
     }
-
-    return 0;
+    const ULONG ch = (Channel < 2) ? Channel : 0;
+    return m_MixerVolume[DeviceType][Index][ch];
 } // MixerVolumeRead
 
 //=============================================================================
@@ -3545,6 +3769,7 @@ Return Value:
 STDMETHODIMP_(void)
 CAdapterCommon::MixerVolumeWrite
 ( 
+    _In_  eDeviceType             DeviceType,
     _In_  ULONG                   Index,
     _In_  ULONG                   Channel,
     _In_  LONG                    Value
@@ -3569,9 +3794,18 @@ Return Value:
 
 --*/
 {
-    if (m_pHW)
+    if (DeviceType >= eMaxDeviceType || Index >= MAX_TOPOLOGY_NODES)
     {
-        m_pHW->SetMixerVolume(Index, Channel, Value);
+        return;
+    }
+    if (Channel == ALL_CHANNELS_ID || Channel >= 2)
+    {
+        m_MixerVolume[DeviceType][Index][0] = Value;
+        m_MixerVolume[DeviceType][Index][1] = Value;
+    }
+    else
+    {
+        m_MixerVolume[DeviceType][Index][Channel] = Value;
     }
 } // MixerVolumeWrite
 
@@ -3681,7 +3915,6 @@ CAdapterCommon::SetCaptureMute
 )
 {
     PAGED_CODE();
-    UNREFERENCED_PARAMETER(Channel);
 
     const ULONG idx = MicCableIndex(DeviceType);
     if (idx >= VIRTUAL_CABLE_COUNT)
@@ -3689,8 +3922,17 @@ CAdapterCommon::SetCaptureMute
         return;
     }
 
-    m_CaptureMute[idx] = Mute ? 1 : 0;
-    DPF(D_TERSE, ("[SetCaptureMute] mic=%lu mute=%ld", idx + 1, (LONG)m_CaptureMute[idx]));
+    const LONG v = Mute ? 1 : 0;
+    if (Channel == ALL_CHANNELS_ID || Channel >= 2)
+    {
+        m_CaptureMute[idx][0] = v;
+        m_CaptureMute[idx][1] = v;
+    }
+    else
+    {
+        m_CaptureMute[idx][Channel] = v;
+    }
+    DPF(D_TERSE, ("[SetCaptureMute] mic=%lu ch=%lu mute=%ld", idx + 1, Channel, v));
 } // SetCaptureMute
 
 //=============================================================================
@@ -3710,7 +3952,7 @@ CAdapterCommon::GetCaptureMutePtr(_In_ eDeviceType DeviceType)
 {
     PAGED_CODE();
     const ULONG idx = MicCableIndex(DeviceType);
-    return (idx < VIRTUAL_CABLE_COUNT) ? &m_CaptureMute[idx] : NULL;
+    return (idx < VIRTUAL_CABLE_COUNT) ? m_CaptureMute[idx] : NULL;
 } // GetCaptureMutePtr
 
 //=============================================================================
@@ -3869,7 +4111,7 @@ CAdapterCommon::PublishIpcStatusToRegistry(void)
     // have kept saying so for any later one).  Report the IPC layout generation
     // this driver speaks instead, which IS a property of the driver.
     // (The value is a plain REG_SZ with no pointers in it -- see D1-11 below.)
-    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build58", 2);
+    RtlStringCchPrintfW(text, 512, L"build=%s ipclayout=%u", L"build61", 2);
     RtlStringCchCatW(text, 512, L" create=");
     for (ULONG i = 0; i < VD_IPC_BRIDGE_COUNT; ++i)
     {
@@ -4157,25 +4399,33 @@ CAdapterCommon::PublishEndpointFormat(_In_ ULONG BridgeIndex)
         KeReleaseSpinLock(&m_EpFormatLock, oldIrql);
     }
 
-    // P2-12: proper even/odd seqlock around format fields so a concurrent reader
-    // can never observe a torn mix of old and new SampleRate / BlockAlign.
-    LONG curSerial = (LONG)b->Shared->FormatSerial;
-    if ((curSerial & 1L) != 0)
+    // R-4: wrap all shared-header writes in SEH; drop the bridge on a fault.
+    __try
     {
-        // Recover if a previous header left an odd serial.
-        InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);
+        // P2-12: proper even/odd seqlock around format fields so a concurrent reader
+        // can never observe a torn mix of old and new SampleRate / BlockAlign.
+        LONG curSerial = (LONG)b->Shared->FormatSerial;
+        if ((curSerial & 1L) != 0)
+        {
+            // Recover if a previous header left an odd serial.
+            InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);
+        }
+        InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);   // odd: write in progress
+
+        b->Shared->SampleRate    = sr;
+        b->Shared->Channels      = ch;
+        b->Shared->BitsPerSample = bits;
+        b->Shared->BlockAlign    = align;
+        b->Shared->SubFormat     = sub;
+        // build 51 (audit #4): keep the owner-session bits when publishing a format.
+        b->Shared->Version       = VD_SHARED_VERSION_MAKE(b->OwnerSession);
+
+        InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);   // even: consistent
     }
-    InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);   // odd: write in progress
-
-    b->Shared->SampleRate    = sr;
-    b->Shared->Channels      = ch;
-    b->Shared->BitsPerSample = bits;
-    b->Shared->BlockAlign    = align;
-    b->Shared->SubFormat     = sub;
-    // build 51 (audit #4): keep the owner-session bits when publishing a format.
-    b->Shared->Version       = VD_SHARED_VERSION_MAKE(b->OwnerSession);
-
-    InterlockedIncrement((volatile LONG*)&b->Shared->FormatSerial);   // even: consistent
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        VdIpcDropSection(b);
+    }
     // NOTE (D1-12): no "m_EpFormatDirty[BridgeIndex] = 0" here any more -- the
     // bit was already consumed atomically at the top of this function.
 }
@@ -5369,37 +5619,42 @@ CAdapterCommon::InstallEndpointFilters
         }
     }
 
-    ntStatus = GetCachedSubdevice(MiniportPair->WaveName, &unknownWave, &unknownMiniWave);
-    if (!NT_SUCCESS(ntStatus) || NULL == unknownWave || NULL == unknownMiniWave)
+    // P1-1.6: do not overwrite an earlier failure (topology install/cache)
+    // with the next step's status -- keep the first error and unwind.
+    if (NT_SUCCESS(ntStatus))
     {
-        bWaveCreated = TRUE;
-
-        // Install Simple Audio Sample wave miniport for the render endpoint.
-        //
-        ntStatus = InstallSubdevice(Irp,
-                                    MiniportPair->WaveName, // make sure this name matches with VIRTUALAUDIODRIVER.<WaveName>.szPname in the inf's [Strings] section
-                                    MiniportPair->TemplateWaveName,
-                                    CLSID_PortWaveRT,
-                                    CLSID_PortWaveRT,   
-                                    MiniportPair->WaveCreateCallback,
-                                    MiniportPair->WaveInterfacePropertyCount,
-                                    MiniportPair->WaveInterfaceProperties,
-                                    DeviceContext,
-                                    MiniportPair,
-                                    NULL,
-                                    IID_IPortWaveRT,
-                                    NULL, 
-                                    &unknownWave,
-                                    &unknownMiniWave
-                                    );
-
-        if (NT_SUCCESS(ntStatus))
+        ntStatus = GetCachedSubdevice(MiniportPair->WaveName, &unknownWave, &unknownMiniWave);
+        if (!NT_SUCCESS(ntStatus) || NULL == unknownWave || NULL == unknownMiniWave)
         {
-            ntStatus = CacheSubdevice(MiniportPair->WaveName, unknownWave, unknownMiniWave);
+            bWaveCreated = TRUE;
+
+            // Install Simple Audio Sample wave miniport for the render endpoint.
+            //
+            ntStatus = InstallSubdevice(Irp,
+                                        MiniportPair->WaveName, // make sure this name matches with VIRTUALAUDIODRIVER.<WaveName>.szPname in the inf's [Strings] section
+                                        MiniportPair->TemplateWaveName,
+                                        CLSID_PortWaveRT,
+                                        CLSID_PortWaveRT,   
+                                        MiniportPair->WaveCreateCallback,
+                                        MiniportPair->WaveInterfacePropertyCount,
+                                        MiniportPair->WaveInterfaceProperties,
+                                        DeviceContext,
+                                        MiniportPair,
+                                        NULL,
+                                        IID_IPortWaveRT,
+                                        NULL, 
+                                        &unknownWave,
+                                        &unknownMiniWave
+                                        );
+
+            if (NT_SUCCESS(ntStatus))
+            {
+                ntStatus = CacheSubdevice(MiniportPair->WaveName, unknownWave, unknownMiniWave);
+            }
         }
     }
 
-    if (unknownTopology && unknownWave)
+    if (NT_SUCCESS(ntStatus) && unknownTopology && unknownWave)
     {
         //
         // register wave <=> topology connections

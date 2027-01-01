@@ -49,8 +49,8 @@
 - 可通过 `BaiZeControl.exe` 或 `手动安装\设置默认格式.bat` 一键统一 8 个端点的默认格式。
 
 ### IPC 模式 vs WASAPI Loopback 模式
-- **`WDM-TO-VST.vst3`** 优先使用 **IPC 共享内存模式**（驱动直接与插件通过 `Local\BaiZeRingN` 交换采样，延迟最低且不受部分系统混音策略影响）；若因跨 Session 权限等原因暂时未连上共享内存，它会自动平滑回退到 **WASAPI Loopback** 模式并在插件 UI 上显示当前连接状态。
-- **`VST-TO-WDM.vst3`** 通过 `Local\BaiZeMicN` 写入虚麦，且内置单写者互斥保护——请勿在同一 DAW 内同时开启两个都指向同一个 `BaiZe Mic N` 的 `VST-TO-WDM` 实例。
+- **`WDM-TO-VST.vst3`** 优先使用 **IPC 共享内存模式**（驱动直接与插件通过 `Local\BaiZeRingN` 交换采样，延迟最低且不受部分系统混音策略影响），Play 端抖动缓冲自适应 **20~60 ms**；若因跨 Session 权限等原因暂时未连上共享内存，它会自动平滑回退到 **WASAPI Loopback** 模式并在插件 UI 上显示当前连接状态。
+- **`VST-TO-WDM.vst3`** 通过 `Local\BaiZeMicN` 写入虚麦，驱动采集端内置 **30~60 ms 自适应抗抖动缓冲垫**（UI 动态显示当前缓冲垫延迟），并内置单写者互斥保护——请勿在同一 DAW 内同时开启两个都指向同一个 `BaiZe Mic N` 的 `VST-TO-WDM` 实例。
 
 ---
 

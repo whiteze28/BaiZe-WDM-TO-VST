@@ -157,6 +157,13 @@ Return Value:
         m_SystemStreams = NULL;
     }
 
+    // P0-4: balance the strong reference taken in the constructor.
+    if (m_pAdapterCommon != NULL)
+    {
+        m_pAdapterCommon->Release();
+        m_pAdapterCommon = NULL;
+    }
+
 } // ~CMiniportWaveRT
 
 //=============================================================================
@@ -850,8 +857,6 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceFormats(_In_ ULONG PinId, _Outptr_op
     PPIN_DEVICE_FORMATS_AND_MODES pDeviceFormatsAndModes = NULL;
     ULONG count = 0;
 
-    AcquireFormatsAndModesLock();
-
     //
     // P0-1 (build 34): PinId is caller supplied and is used below as an index
     // into m_DeviceFormatsAndModes.  The old code only carried ASSERTs, which
@@ -878,7 +883,6 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceFormats(_In_ ULONG PinId, _Outptr_op
         *ppFormats = NULL;
     }
 
-    ReleaseFormatsAndModesLock();
 
     return count;
 }
@@ -901,8 +905,6 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceModes(_In_ ULONG PinId, _Outptr_opt_
 {
     PMODE_AND_DEFAULT_FORMAT modes = NULL;
     ULONG numModes = 0;
-
-    AcquireFormatsAndModesLock();
 
     //
     // P0-1 (build 34): same bounds problem as GetPinSupportedDeviceFormats --
@@ -933,7 +935,6 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceModes(_In_ ULONG PinId, _Outptr_opt_
         }
     }
 
-    ReleaseFormatsAndModesLock();
     return numModes;
 }
 
@@ -941,8 +942,6 @@ ULONG CMiniportWaveRT::GetPinSupportedDeviceModes(_In_ ULONG PinId, _Outptr_opt_
 BOOL CMiniportWaveRT::IsSystemCapturePin(ULONG nPinId)
 {
     BOOL isSystemCapture = FALSE;
-
-    AcquireFormatsAndModesLock();
 
     //
     // P0-1 (build 34): never index with an unvalidated pin id.  Out of range
@@ -953,7 +952,6 @@ BOOL CMiniportWaveRT::IsSystemCapturePin(ULONG nPinId)
         isSystemCapture = (m_DeviceFormatsAndModes[nPinId].PinType == SystemCapturePin);
     }
 
-    ReleaseFormatsAndModesLock();
     return isSystemCapture;
 }
 
@@ -961,8 +959,6 @@ BOOL CMiniportWaveRT::IsSystemCapturePin(ULONG nPinId)
 BOOL CMiniportWaveRT::IsSystemRenderPin(ULONG nPinId)
 {
     BOOL isSystemRender = FALSE;
-
-    AcquireFormatsAndModesLock();
 
     //
     // P0-1 (build 34): see IsSystemCapturePin.
@@ -972,7 +968,6 @@ BOOL CMiniportWaveRT::IsSystemRenderPin(ULONG nPinId)
         isSystemRender = (m_DeviceFormatsAndModes[nPinId].PinType == SystemRenderPin);
     }
 
-    ReleaseFormatsAndModesLock();
     return isSystemRender;
 }
 
@@ -980,8 +975,6 @@ BOOL CMiniportWaveRT::IsSystemRenderPin(ULONG nPinId)
 BOOL CMiniportWaveRT::IsBridgePin(ULONG nPinId)
 {
     BOOL isBridge = FALSE;
-
-    AcquireFormatsAndModesLock();
 
     //
     // P0-1 (build 34): see IsSystemCapturePin.
@@ -991,7 +984,6 @@ BOOL CMiniportWaveRT::IsBridgePin(ULONG nPinId)
         isBridge = (m_DeviceFormatsAndModes[nPinId].PinType == BridgePin);
     }
 
-    ReleaseFormatsAndModesLock();
     return isBridge;
 }
 
@@ -1462,6 +1454,10 @@ _In_  PPCEVENT_REQUEST EventRequest
         // If we have the interface and EventEntry is defined ...
         if (EventRequest->EventEntry)
         {
+            if (m_pPortEvents == NULL)
+            {
+                return STATUS_UNSUCCESSFUL;
+            }
             switch (EventRequest->EventItem->Id)
             {
                 // Add pincaps format change event to support the force sample rate feature
@@ -1712,7 +1708,13 @@ CMiniportWaveRT::PowerChangeState
 
         for (ULONG i = 0; i < count; ++i)
         {
-            if (streams[i]->m_KsState == KSSTATE_RUN)
+            // P1-1.6: read the stream state under its position lock before
+            // pausing (PowerChangeState runs at PASSIVE_LEVEL).
+            KIRQL stateIrql;
+            KeAcquireSpinLock(&streams[i]->m_PositionSpinLock, &stateIrql);
+            const KSSTATE st = streams[i]->m_KsState;
+            KeReleaseSpinLock(&streams[i]->m_PositionSpinLock, stateIrql);
+            if (st == KSSTATE_RUN)
             {
                 streams[i]->SetState(KSSTATE_PAUSE);
             }

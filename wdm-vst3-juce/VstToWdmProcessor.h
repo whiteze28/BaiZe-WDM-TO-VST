@@ -71,7 +71,14 @@ public:
         const int maxBlk = juce::jmax(32, samplesPerBlock);
         mMaxBlock.store(maxBlk);
         if (mSpare.size() < static_cast<size_t>(maxBlk))
-            mSpare.assign(static_cast<size_t>(maxBlk), 0.0f);
+        {
+            // P1-2.3: wait for in-flight audio callbacks before growing mSpare.
+            WdmPrepareExclusiveScope excl(mPrepareGrowing);
+            for (int w = 0; w < 50 && mAudioCallCount.load(std::memory_order_seq_cst) != 0; ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (mAudioCallCount.load(std::memory_order_seq_cst) == 0)
+                mSpare.assign(static_cast<size_t>(maxBlk), 0.0f);
+        }
         auto render = currentBridgeShared();
         if (render)
         {
@@ -105,6 +112,14 @@ public:
             explicit ReaderScope(std::atomic<int>& r) : c(r) { c.fetch_add(1, std::memory_order_acq_rel); }
             ~ReaderScope() { c.fetch_sub(1, std::memory_order_acq_rel); }
         } readerScope(mActiveReaders);
+
+        // P1-2.3: audio callback admission around mSpare growth in prepareToPlay.
+        WdmAudioCallScope audioScope(mAudioCallCount);
+        if (mPrepareGrowing.load(std::memory_order_seq_cst))
+        {
+            updateMeter(buffer);
+            return;
+        }
 
         // H2: lock-free (see the WDM-TO-VST note).  The bridge stays alive until
         // the message loop releases it, so no reference counting is needed here.
@@ -435,7 +450,12 @@ private:
         }
         for (auto& entry : gone)
         {
-            if (entry.bridge && (activeReadersRemain || entry.bridge->wasLeaked()))
+            if (!entry.bridge)
+                continue;
+            // P0-7: close() first so wasLeaked() reflects a failed worker join
+            // and the bridge is parked instead of being destructed under it.
+            entry.bridge->close();
+            if (activeReadersRemain || entry.bridge->wasLeaked())
             {
                 wdmLog("VST-TO-WDM: parking retired bridge for process lifetime");
                 WdmBridge::parkLeakedBridge(std::move(entry.bridge));
@@ -847,7 +867,6 @@ private:
     std::shared_ptr<WdmRender>            mBridgeShared;
     mutable std::mutex                    mRetiredMutex;
     std::vector<RetiredBridge>            mRetired;
-    std::vector<std::shared_ptr<WdmRender>> mParked;
     std::atomic<int>                      mActiveReaders{ 0 };
     std::shared_ptr<std::atomic<bool>>    mAlive{ std::make_shared<std::atomic<bool>>(true) };
 
@@ -884,6 +903,8 @@ private:
     // O1: audio-thread channel pointers (no per-block allocation).
     std::vector<float*>     mPtrs{ nullptr, nullptr };
     std::vector<float>      mSpare;
+    std::atomic<int>        mAudioCallCount{ 0 };
+    std::atomic<bool>       mPrepareGrowing{ false };
 
     std::atomic<float>      mLevelL{ 0.0f };
     std::atomic<float>      mLevelR{ 0.0f };

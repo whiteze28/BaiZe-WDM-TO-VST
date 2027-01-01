@@ -63,7 +63,7 @@ void ReleaseRegistryStringBuffer()
 
     if (g_RegistryPath.Buffer != NULL)
     {
-        ExFreePool(g_RegistryPath.Buffer);
+        ExFreePoolWithTag(g_RegistryPath.Buffer, MINADAPTER_POOLTAG);
         g_RegistryPath.Buffer = NULL;
         g_RegistryPath.Length = 0;
         g_RegistryPath.MaximumLength = 0;
@@ -152,16 +152,27 @@ NTSTATUS - SUCCESS if able to configure the framework
     // Initializing the unicode string, so that if it is not allocated it will not be deallocated too.
     RtlInitUnicodeString(&g_RegistryPath, NULL);
 
-    g_RegistryPath.MaximumLength = RegistryPath->Length + sizeof(WCHAR);
+    // P1-1.6: validate the caller-supplied UNICODE_STRING before appending so a
+    // bogus/oversized Length can never overflow MaximumLength.
+    if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+        RegistryPath->Length == 0 || RegistryPath->Length > 0xFFF0u)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    g_RegistryPath.MaximumLength = (USHORT)(RegistryPath->Length + sizeof(WCHAR));
 
     g_RegistryPath.Buffer = (PWCH)ExAllocatePool2(POOL_FLAG_PAGED, g_RegistryPath.MaximumLength, MINADAPTER_POOLTAG);
 
     if (g_RegistryPath.Buffer == NULL)
     {
+        g_RegistryPath.MaximumLength = 0;
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlAppendUnicodeToString(&g_RegistryPath, RegistryPath->Buffer);
+    RtlCopyMemory(g_RegistryPath.Buffer, RegistryPath->Buffer, RegistryPath->Length);
+    g_RegistryPath.Length = RegistryPath->Length;
+    g_RegistryPath.Buffer[RegistryPath->Length / sizeof(WCHAR)] = L'\0';
 
     return STATUS_SUCCESS;
 }

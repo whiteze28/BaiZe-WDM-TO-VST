@@ -67,6 +67,7 @@ private:
     void handleSetDefaultFormat(int bitsPerSample);
     void handleExportDiag();
     void setActionBusy(bool busy);
+    void runBackground(std::function<void()> fn);
 
     void handleCheckUpdate();
     void handleDownloadUpdate();
@@ -127,6 +128,8 @@ private:
     UpdateCheckOutcome mLastUpdateCheck;
     std::atomic<bool>  mUpdateBusy { false };
     std::atomic<bool>  mActionBusy { false };
+    // P1-3.3: controlled background jobs (replaces detached std::thread).
+    juce::ThreadPool     mBackgroundPool { 2 };
 
     juce::String mStatusFooter;
     bool mStatusIsError = false;

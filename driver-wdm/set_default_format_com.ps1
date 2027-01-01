@@ -16,7 +16,8 @@ param(
     [ValidateSet('All', 'Play', 'Mic')][string]$Only = 'All',
     [int]$WaitForEndpoints = 0,
     [switch]$ListOnly,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [string]$DeleteTask = ''
 )
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -139,7 +140,15 @@ public static class BzPropStore
         if (p == IntPtr.Zero) return "(null)";
         ushort ch   = (ushort)Marshal.ReadInt16(p, 2);
         uint   rate = (uint)Marshal.ReadInt32(p, 4);
+        ushort tag  = (ushort)Marshal.ReadInt16(p, 0);
         ushort bits = (ushort)Marshal.ReadInt16(p, 14);
+        if (tag == 0xFFFE) {
+            ushort cb = (ushort)Marshal.ReadInt16(p, 16);
+            if (cb >= 22) {
+                ushort valid = (ushort)Marshal.ReadInt16(p, 18);
+                if (valid > 0 && valid <= bits) bits = valid;
+            }
+        }
         return bits + "bit / " + rate + "Hz / " + ch + "ch";
     }
 
@@ -352,6 +361,13 @@ else {
     if ($okCount -gt 0) { Say '「声音」面板与音频服务已同步更新。' }
 }
 Say '================== 结束 =================='
+if ($DeleteTask) {
+    try {
+        if (Get-ScheduledTask -TaskName $DeleteTask -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName $DeleteTask -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
 if (-not $ListOnly -and $okCount -eq 0) { exit 10 }
 if (-not $NoPause -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) {
     Write-Host ''; Write-Host '按任意键关闭...' -ForegroundColor Yellow

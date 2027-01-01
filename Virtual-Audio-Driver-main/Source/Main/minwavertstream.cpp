@@ -227,6 +227,12 @@ Return Value:
     m_pLoopbackBuffer = NULL;
     m_pCaptureGain = NULL;
     m_pCaptureMute = NULL;
+    m_bHavePendingFormat = FALSE;
+    m_pendingSubFormat = 0;
+    m_pendingRate = 0;
+    m_pendingChannels = 0;
+    m_pendingBits = 0;
+    m_pendingBlockAlign = 0;
     m_ulDmaBufferSize = 0;
     m_pDmaBuffer = NULL;
     m_ulNotificationsPerBuffer = 0;
@@ -391,14 +397,12 @@ Return Value:
             }
         }
         m_bFloatFormat = (subFormat == VD_SUBFORMAT_FLOAT) ? TRUE : FALSE;
-
-        m_pMiniport->GetAdapterCommObj()->SetEndpointFormat(
-            m_pMiniport->GetDeviceType(),
-            pWfEx->nSamplesPerSec,
-            pWfEx->nChannels,
-            pWfEx->wBitsPerSample,
-            pWfEx->nBlockAlign,
-            subFormat);
+        m_pendingSubFormat = subFormat;
+        m_pendingRate = pWfEx->nSamplesPerSec;
+        m_pendingChannels = pWfEx->nChannels;
+        m_pendingBits = pWfEx->wBitsPerSample;
+        m_pendingBlockAlign = pWfEx->nBlockAlign;
+        m_bHavePendingFormat = TRUE;
     }
 
     // D1-13 (2026-10-02): the m_pDpc allocation that used to be here is gone --
@@ -507,6 +511,21 @@ Return Value:
     if (NT_SUCCESS(ntStatus))
     {
         m_bUnregisterStream = TRUE;
+    }
+
+    // P1-1.5: publish the negotiated format only after every allocation and the
+    // stream registration succeeded; a failed Init must not leave a dirty /
+    // valid format cached in the adapter.
+    if (NT_SUCCESS(ntStatus) && m_bHavePendingFormat)
+    {
+        m_pMiniport->GetAdapterCommObj()->SetEndpointFormat(
+            m_pMiniport->GetDeviceType(),
+            m_pendingRate,
+            m_pendingChannels,
+            m_pendingBits,
+            m_pendingBlockAlign,
+            m_pendingSubFormat);
+        m_bHavePendingFormat = FALSE;
     }
 
 Done:
@@ -746,6 +765,11 @@ VOID CMiniportWaveRTStream::FreeBufferWithNotification
     m_pDmaBuffer = NULL;
     m_ulDmaBufferSize = 0;
     m_ulNotificationsPerBuffer = 0;
+    // P0-6: clear the notification intervals too, so a later polling-mode
+    // allocation/SetState(RUN) cannot read a stale 1 ms interval and start the
+    // high-resolution timer by mistake.
+    m_ulNotificationIntervalMs = 0;
+    m_ullNotificationIntervalHns = 0;
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
     if (Mdl_ != NULL)
@@ -949,6 +973,8 @@ _In_        ULONG       Size_
     m_pDmaBuffer = NULL;
     m_ulDmaBufferSize = 0;
     m_ulNotificationsPerBuffer = 0;
+    m_ulNotificationIntervalMs = 0;
+    m_ullNotificationIntervalHns = 0;
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
     if (Mdl_ != NULL)
@@ -1109,8 +1135,17 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     ULONGLONG ullLinearPosition = m_ullLinearPosition;
     ULONGLONG hnsElapsedTimeCarryForward = m_hnsElapsedTimeCarryForward;
     ULONGLONG ullDmaTimeStamp = m_ullDmaTimeStamp;
+    // P0-6: snapshot the DMA divisor under the same lock FreeBufferWithNotification
+    // clears it in, so the arithmetic below can never divide by zero.
+    const ULONG notificationsPerBuffer = m_ulNotificationsPerBuffer;
+    const ULONG dmaBufferSize = m_ulDmaBufferSize;
 
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+
+    if (notificationsPerBuffer == 0 || dmaBufferSize == 0)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     // The 0-based number of the last completed packet
     // FUTURE-2014/10/27 Update to allow different numbers of packets per WaveRT buffer
@@ -1138,7 +1173,7 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     // driver, it is extrapolated from the sample driver's internal simulated position correlation
     // [m_ullLinearPosition @ m_ullDmaTimeStamp] and the sample's internal 64-bit packet counter, subtracting
     // 1 from the packet counter to compute the time at the start of that last completed packet.
-    ULONGLONG linearPositionOfAvailablePacket = (ULONGLONG)packetCounter * (m_ulDmaBufferSize / m_ulNotificationsPerBuffer);
+    ULONGLONG linearPositionOfAvailablePacket = (ULONGLONG)packetCounter * (dmaBufferSize / notificationsPerBuffer);
     // Need to divide by (1000 * 10000 because m_ulDmaMovementRate is average bytes per sec
     ULONGLONG carryForwardBytes = (hnsElapsedTimeCarryForward * m_ulDmaMovementRate) / 10000000ULL;
     ULONGLONG curLinearWithCarry = ullLinearPosition + carryForwardBytes;
@@ -1149,7 +1184,12 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     ULONGLONG timeOfAvailablePacketInHns = (ullDmaTimeStamp > deltaTimeInHns)
         ? (ullDmaTimeStamp - deltaTimeInHns)
         : 0;
-    ULONGLONG timeOfAvailablePacketInQpc = timeOfAvailablePacketInHns * m_ullPerformanceCounterFrequency.QuadPart / 10000000ULL;
+    // P1-1.1: avoid hns * QPC-frequency overflow (~51.2 h at 10 MHz QPC) by
+    // splitting into whole seconds and a sub-second remainder.
+    const ULONGLONG qpcFreq = m_ullPerformanceCounterFrequency.QuadPart;
+    ULONGLONG timeOfAvailablePacketInQpc =
+        (timeOfAvailablePacketInHns / 10000000ULL) * qpcFreq +
+        ((timeOfAvailablePacketInHns % 10000000ULL) * qpcFreq) / 10000000ULL;
 
     *PerformanceCounterValue = timeOfAvailablePacketInQpc;
 
@@ -1196,7 +1236,15 @@ NTSTATUS CMiniportWaveRTStream::SetWritePacket
     KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
     // 1-based count of completed packets, 0-based packet number of current packet
     LONGLONG currentPacket = m_llPacketCounter;
+    // P0-6: snapshot the DMA divisor under the lock (see GetReadPacket).
+    const ULONG notificationsPerBuffer = m_ulNotificationsPerBuffer;
+    const ULONG dmaBufferSize = m_ulDmaBufferSize;
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+
+    if (notificationsPerBuffer == 0 || dmaBufferSize == 0)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     // If not running, the current packet hasn't actually started transfering so OS should be writing
     // to the current packet. If running, then the current packing is already transfering to hardware
@@ -1218,8 +1266,8 @@ NTSTATUS CMiniportWaveRTStream::SetWritePacket
         return STATUS_DATA_OVERRUN;
     }
 
-    ULONG packetSize = (m_ulDmaBufferSize / m_ulNotificationsPerBuffer);
-    ULONG packetIndex = PacketNumber % m_ulNotificationsPerBuffer;
+    ULONG packetSize = (dmaBufferSize / notificationsPerBuffer);
+    ULONG packetIndex = PacketNumber % notificationsPerBuffer;
     ULONG ulCurrentWritePosition = packetIndex * packetSize;
 
     // Check if EOS flag was passed
@@ -1606,18 +1654,32 @@ NTSTATUS CMiniportWaveRTStream::SetState
 
             if (m_ulNotificationIntervalMs > 0)
             {
-                // Set timer for 1 ms. This will cause DPC to run every 1 ms but driver will send out 
-                // notification events only after notification interval. This timer is used by Simple Audio Sample to 
-                // emulate hardware and send out notification event. Real hardware should not use this
-                // timer to fire notification event as it will drain power if the timer is running at 1 msec.
+                // R-1: never schedule at exactly intervalHns -- a high-resolution
+                // timer can fire a few hundred microseconds early and
+                // TimerNotifyRT's >= interval check would then skip a full period.
+                // Use half the notification interval capped at 4 ms (floor 1 ms)
+                // so the next tick recovers any early/late jitter in <= 4 ms.
+                ULONGLONG intervalHns = m_ullNotificationIntervalHns;
+                if (intervalHns < HNSTIME_PER_MILLISECOND)
+                {
+                    intervalHns = HNSTIME_PER_MILLISECOND;
+                }
+                ULONGLONG periodHns = intervalHns / 2ULL;
+                if (periodHns > 4ULL * HNSTIME_PER_MILLISECOND)
+                {
+                    periodHns = 4ULL * HNSTIME_PER_MILLISECOND;
+                }
+                if (periodHns < HNSTIME_PER_MILLISECOND)
+                {
+                    periodHns = HNSTIME_PER_MILLISECOND;
+                }
                 ExSetTimer
                 (
                     m_pNotificationTimer,
-                    (-1) * HNSTIME_PER_MILLISECOND,
-                    HNSTIME_PER_MILLISECOND, // 1 ms 
+                    -(LONGLONG)periodHns,
+                    (LONGLONG)periodHns,
                     NULL
                  );
-
             }
 
             break;
@@ -2055,14 +2117,19 @@ Routine Description:
 
     const BOOLEAN isFloat = m_bFloatFormat;
 
-    if (m_pCaptureMute != NULL && *m_pCaptureMute != 0)
+    // P1-1.5: mute is per channel (index 0 = left/ch0, 1 = right/ch1).
+    const LONG mute0 = (m_pCaptureMute != NULL) ? m_pCaptureMute[0] : 0;
+    const LONG mute1 = (m_pCaptureMute != NULL) ? m_pCaptureMute[1] : 0;
+    if (mute0 != 0 && (channels == 1 || mute1 != 0))
     {
         RtlZeroMemory(pData, frames * blockAlign);
         return;
     }
 
-    const LONG gain0 = m_pCaptureGain[0];
-    const LONG gain1 = (channels > 1) ? m_pCaptureGain[1] : m_pCaptureGain[0];
+    const LONG gain0 = (mute0 != 0) ? 0 : m_pCaptureGain[0];
+    const LONG gain1 = (channels > 1)
+                           ? ((mute1 != 0) ? 0 : m_pCaptureGain[1])
+                           : gain0;
     if (gain0 == 65536 && gain1 == 65536)
     {
         return;                              // 0 dB -- nothing to do
@@ -2252,6 +2319,7 @@ TimerNotifyRT
     }
 
     KIRQL oldIrql;
+    ULONGLONG completedPackets = 1;
     KeAcquireSpinLock(&_this->m_PositionSpinLock, &oldIrql);
 
     qpc = KeQueryPerformanceCounter(&qpcFrequency);
@@ -2279,6 +2347,31 @@ TimerNotifyRT
             _this->m_hnsDPCTimeCarryForward = (LONGLONG)(elapsedHns % intervalHns);
             _this->m_ullLastDPCTimeStamp = hnsCurrentTime;
             bufferCompleted = TRUE;
+            // P1-1.3: a delayed DPC can cover several notification intervals;
+            // advance the packet counter by the same number of whole periods
+            // (capped to one DMA buffer period, matching UpdatePosition's clamp).
+            completedPackets = elapsedHns / intervalHns;
+            if (completedPackets == 0)
+            {
+                completedPackets = 1;
+            }
+            ULONGLONG maxPackets = (_this->m_ulNotificationsPerBuffer > 0)
+                                       ? (ULONGLONG)_this->m_ulNotificationsPerBuffer
+                                       : 1ULL;
+            if (completedPackets > maxPackets)
+            {
+                completedPackets = maxPackets;
+            }
+        }
+        else if (intervalHns >= 10000ULL &&
+                 elapsedHns + 10000ULL >= intervalHns)
+        {
+            // R-1: tolerate a timer firing up to 1 ms early; keep the small
+            // negative remainder so the next wake still lands on schedule.
+            _this->m_hnsDPCTimeCarryForward = (LONGLONG)elapsedHns - (LONGLONG)intervalHns;
+            _this->m_ullLastDPCTimeStamp = hnsCurrentTime;
+            bufferCompleted = TRUE;
+            completedPackets = 1;
         }
     }
     else
@@ -2302,7 +2395,7 @@ TimerNotifyRT
 
     if (!_this->m_bEoSReceived)
     {
-        _this->m_llPacketCounter++;
+        _this->m_llPacketCounter += (LONGLONG)completedPackets;
     }
     
     pAdapterComm = _this->m_pMiniport->GetAdapterCommObj();

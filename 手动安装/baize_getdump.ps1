@@ -126,7 +126,7 @@ try {
         $cur  = ($pkgLines[$i]   -split ':', 2)[1]
         $prev = ($pkgLines[$i-1] -split ':', 2)[1]
         if (-not $cur -or -not $prev) { continue }
-        if ($cur.Trim() -match '(?i)^virtualaudiodriver\.inf$') { $pkgs += $prev.Trim() }
+        if ($cur.Trim() -match '(?i)^(baizewdmdriver|virtualaudiodriver)\.inf$') { $pkgs += $prev.Trim() }
     }
 } catch { }
 if ($pkgs.Count -gt 0) { Emit ("  DriverStore 里还有驱动包: {0}" -f ($pkgs -join ', ')) }

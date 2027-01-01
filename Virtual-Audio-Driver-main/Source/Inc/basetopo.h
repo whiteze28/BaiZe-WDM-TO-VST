@@ -30,11 +30,13 @@ class CMiniportTopologyVirtualAudioDriver
     PPCFILTER_DESCRIPTOR        m_FilterDescriptor;     // Filter descriptor.
     PPORTEVENTS                 m_PortEvents;           // Event interface.
     USHORT                      m_DeviceMaxChannels;    // Max device channels.
+    eDeviceType                 m_DeviceType;           // endpoint slot (per-endpoint mixer)
 
   public:
     CMiniportTopologyVirtualAudioDriver(
         _In_        PCFILTER_DESCRIPTOR    *FilterDesc,
-        _In_        USHORT                  DeviceMaxChannels
+        _In_        USHORT                  DeviceMaxChannels,
+        _In_        eDeviceType             DeviceType
         );
     
     ~CMiniportTopologyVirtualAudioDriver();

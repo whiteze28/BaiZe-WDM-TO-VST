@@ -73,10 +73,19 @@ inline void wdmLogRotateIfNeeded(const wchar_t* path)
 
 inline void wdmLog(const char* fmt, ...)
 {
+    // P1-2.4: serialize concurrent log writers (worker / message threads) and
+    // build the path with a length check instead of an unchecked wcscat_s.
+    static std::mutex& logMutex = *new std::mutex();
+    std::lock_guard<std::mutex> logLock(logMutex);
+
+    const wchar_t* const logName = L"wdm_vst3_diag.log";
     wchar_t tmp[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, tmp) == 0)
+    const DWORD n = GetTempPathW(MAX_PATH, tmp);
+    if (n == 0 || n >= MAX_PATH || n + wcslen(logName) >= MAX_PATH)
+    {
         wcscpy_s(tmp, MAX_PATH, L"C:\\");
-    wcscat_s(tmp, MAX_PATH, L"wdm_vst3_diag.log");
+    }
+    wcscat_s(tmp, MAX_PATH, logName);
     wdmLogRotateIfNeeded(tmp);
     FILE* f = nullptr;
     if (_wfopen_s(&f, tmp, L"a") == 0 && f)
@@ -198,6 +207,8 @@ public:
     bool write(const void* data, size_t bytes);
     size_t read(void* data, size_t bytes);           // consumer; zero-fills underrun
     size_t discard(size_t bytes);                    // consumer-only: drop stale bytes
+    size_t discardUpTo(uint64_t targetWritePos);     // consumer-only: drop bytes < target
+    uint64_t writePos() const { return mWrite.load(std::memory_order_acquire); }
 
     size_t used() const
     {
@@ -494,6 +505,10 @@ protected:
     // wdmLog).
     void publishFormatLog(int rate, int channels, int bits, bool isFloat, unsigned long serial);
     void drainFormatLog();
+
+    // R-2: release WASAPI COM interfaces on the bridge's own MTA worker thread
+    // (before it exits) so teardown/close never needs to create a thread.
+    void releaseBridgeComOnWorker();
 };
 
 //------------------------------------------------------------------------------
@@ -588,6 +603,11 @@ private:
     // build 54: blocks exceeding the preallocated scratch (never resize on the
     // audio thread). Worker thread logs this counter when it changes.
     std::atomic<unsigned> mOversizedBlocks{ 0 };
+    // P0-9 / R-5: producer (captureThread) asks the consumer (audio thread) to
+    // drop stale ring data up to the recorded write cursor on a format/rate
+    // change; discard() itself is consumer-only.
+    std::atomic<int>      mRingDiscardRequest{ 0 };
+    std::atomic<uint64_t> mRingDiscardTarget{ 0 };
 
     // P0-3 (1.2.12): the part of close() that may run only after the worker is
     // confirmed dead.  close() returns early (and leaks) when the join times out.

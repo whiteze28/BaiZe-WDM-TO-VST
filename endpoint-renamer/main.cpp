@@ -22,6 +22,7 @@
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
+#include <winsvc.h>
 
 #include <mmdeviceapi.h>
 #include <propsys.h>
@@ -274,8 +275,17 @@ struct RegSecurityBackup
     }
 };
 
+// P1-3.1: GetNamedSecurityInfoW / SetNamedSecurityInfoW with SE_REGISTRY_KEY
+// require the "MACHINE\\" object-name prefix; a bare "SOFTWARE\\..." path fails.
+static std::wstring machineRegistryPath(const std::wstring& path)
+{
+    return L"MACHINE\\" + path;
+}
+
 // Take ownership of the endpoint's Properties key and grant the current user
 // FullControl.  The original owner/DACL are captured in backup for restore.
+// Two steps: take ownership first, then (now that we own the key) grant DACL;
+// never request WRITE_OWNER|WRITE_DAC in a single open handle.
 static LONG takeOwnershipAndGrant(const std::wstring& path, RegSecurityBackup& backup)
 {
     enablePrivilege(SE_TAKE_OWNERSHIP_NAME);
@@ -286,7 +296,8 @@ static LONG takeOwnershipAndGrant(const std::wstring& path, RegSecurityBackup& b
     if (!currentUserSid(sid))
         return ERROR_ACCESS_DENIED;
 
-    wchar_t* pPath = _wcsdup(path.c_str());
+    const std::wstring secPath = machineRegistryPath(path);
+    wchar_t* pPath = _wcsdup(secPath.c_str());
     if (!pPath)
     {
         free(sid);
@@ -305,25 +316,15 @@ static LONG takeOwnershipAndGrant(const std::wstring& path, RegSecurityBackup& b
         return br != ERROR_SUCCESS ? br : ERROR_ACCESS_DENIED;
     }
 
-    HKEY key = nullptr;
-    LONG lr = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
-                            READ_CONTROL | WRITE_DAC | WRITE_OWNER, &key);
-    if (lr != ERROR_SUCCESS)
-    {
-        free(pPath);
-        free(sid);
-        return lr;
-    }
-
-    // Owner = current user.
-    lr = (LONG)SetSecurityInfo((HANDLE)key, SE_REGISTRY_KEY,
-                               OWNER_SECURITY_INFORMATION,
-                               sid, nullptr, nullptr, nullptr);
+    // Step 1: owner = current user.
+    LONG lr = (LONG)SetNamedSecurityInfoW(pPath, SE_REGISTRY_KEY,
+                                          OWNER_SECURITY_INFORMATION,
+                                          sid, nullptr, nullptr, nullptr);
     logMsg("    take ownership lr=%ld", lr);
     if (lr == ERROR_SUCCESS)
         backup.ownerChanged = true;
 
-    // Grant current user FullControl on the DACL.
+    // Step 2: grant current user FullControl on the DACL.
     LONG result = lr;
     if (lr == ERROR_SUCCESS)
     {
@@ -353,7 +354,6 @@ static LONG takeOwnershipAndGrant(const std::wstring& path, RegSecurityBackup& b
             logMsg("    SetEntriesInAcl failed lr=%ld", result);
         }
     }
-    RegCloseKey(key);
     free(pPath);
     free(sid);
     return result;
@@ -365,7 +365,8 @@ static void restoreRegistrySecurity(const std::wstring& path, RegSecurityBackup&
 {
     if (!backup.sd)
         return;
-    wchar_t* pPath = _wcsdup(path.c_str());
+    const std::wstring secPath = machineRegistryPath(path);
+    wchar_t* pPath = _wcsdup(secPath.c_str());
     if (!pPath)
         return;
     if (backup.daclChanged && backup.dacl)
@@ -571,19 +572,69 @@ static bool forceRenameRequested()
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// P1-3.2: stock suffixes that Windows/drivers append to a generic caption.
+// Only these may be stripped before isGenericBase(); a user suffix such as
+// "(网易云)" must protect the whole name from being overwritten.
+static bool isStockSuffix(const std::wstring& suffixLower)
+{
+    static const wchar_t* kStock[] = {
+        L"baize wdm driver", L"baize wdm-to-vst", L"high definition audio",
+        L"realtek", L"usb audio", L"conexant", L"display audio",
+        L"bluetooth", L"hands-free", L"amd", L"nvidia", L"intel",
+    };
+    for (const wchar_t* t : kStock)
+        if (suffixLower.find(t) != std::wstring::npos)
+            return true;
+    const size_t p = suffixLower.find(L'(');
+    if (p != std::wstring::npos && p + 2 < suffixLower.size())
+    {
+        const wchar_t c = suffixLower[p + 1];
+        if (c >= L'1' && c <= L'9' && suffixLower[p + 2] == L'-')
+            return true;             // "(2- ...)" style stock suffix
+    }
+    return false;
+}
+
+static std::wstring trimLower(const std::wstring& s)
+{
+    std::wstring b = lowerW(s);
+    size_t st = 0;
+    while (st < b.size() && (b[st] == L' ' || b[st] == L'\t'))
+        ++st;
+    b.erase(0, st);
+    while (!b.empty() && (b.back() == L' ' || b.back() == L'\t'))
+        b.pop_back();
+    return b;
+}
+
 static bool shouldRename(const std::wstring& cur2, const std::wstring& cur14,
                          const std::wstring& target)
 {
     const std::wstring cur = cur2.empty() ? cur14 : cur2;
     if (cur.empty())
         return true;
-    const std::wstring b = lowerW(baseName(cur));
-    if (b.empty())
+    const std::wstring raw = trimLower(cur);
+    if (raw.empty())
         return true;
-    if (isOurNameBase(b))
+    if (isOurNameBase(raw))
         return true;
-    if (isGenericBase(b))
+    if (isGenericBase(raw))
         return true;
+    // Only strip a trailing "(...)" / "（...）" when the prefix is a generic
+    // caption AND the suffix is a known stock suffix; otherwise keep it.
+    size_t cut = raw.find(L" (");
+    const size_t full = raw.find(L"\uff08");
+    if (full != std::wstring::npos && (cut == std::wstring::npos || full < cut))
+        cut = full;
+    if (cut != std::wstring::npos)
+    {
+        std::wstring prefix = raw.substr(0, cut);
+        while (!prefix.empty() && (prefix.back() == L' ' || prefix.back() == L'\t'))
+            prefix.pop_back();
+        const std::wstring suffix = raw.substr(cut);
+        if (isGenericBase(prefix) && isStockSuffix(suffix))
+            return true;
+    }
     (void)target;
     return false;                    // user-defined name -> keep
 }
@@ -685,6 +736,8 @@ static int runSelfTest()
         { L"\u6b4c\u66f2\u8f93\u51fa",                   false, "user rename (song)" },
         { L"BaiZe Play 1 - Netease",                       false, "user rename (suffix on play)" },
         { L"BaiZe Mic 2 \u4e3b\u9ea6",                     false, "user rename (suffix on mic)" },
+        { L"\u626c\u58f0\u5668 (\u7f51\u6613\u4e91)",     false, "user rename (generic + custom paren suffix)" },
+        { L"Speakers (Netease)",                           false, "user rename (english custom paren suffix)" },
     };
     wchar_t tmp[MAX_PATH];
     if (GetTempPathW(MAX_PATH, tmp) != 0)
@@ -713,6 +766,46 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
         return runSelfTest();
     const bool dump = (lpCmdLine && wcsstr(lpCmdLine, L"--dump") != nullptr);
     logMsg("==== BaiZeEndpointRenamer %s ====", dump ? "dump" : "start");
+
+    // P2.5: if the driver service is absent/not running there is nothing this
+    // tool can rename; exit early instead of waiting 30 x 2 s at boot.
+    {
+        bool serviceReady = false;
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (scm != nullptr)
+        {
+            const wchar_t* svcNames[] = { L"BaiZeWdmDriver", L"VirtualAudioDriver" };
+            SC_HANDLE svc = nullptr;
+            for (const wchar_t* sn : svcNames)
+            {
+                svc = OpenServiceW(scm, sn, SERVICE_QUERY_STATUS);
+                if (svc != nullptr)
+                    break;
+            }
+            if (svc != nullptr)
+            {
+                for (int i = 0; i < 6; ++i)
+                {
+                    SERVICE_STATUS st = {};
+                    if (QueryServiceStatus(svc, &st) &&
+                        st.dwCurrentState == SERVICE_RUNNING)
+                    {
+                        serviceReady = true;
+                        break;
+                    }
+                    if (i < 5)
+                        Sleep(1000);
+                }
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scm);
+        }
+        if (!serviceReady)
+        {
+            logMsg("BaiZeWdmDriver service not installed/running -- nothing to rename");
+            return 0;
+        }
+    }
 
     ScopedCom com;
     if (!com.usable())

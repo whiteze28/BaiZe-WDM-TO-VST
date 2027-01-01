@@ -1,4 +1,16 @@
 cmake_minimum_required(VERSION 3.15)
+# 1.2.42: stability/audit fixes (P0/P1/P2):
+#   - drainRetired() closes a retired bridge before checking wasLeaked() and parks
+#     bridges whose worker did not stop (no UAF), unused mParked removed.
+#   - recompute() clamps chunkFrames (then derives chunkBytes) so data/convBuf stay
+#     consistent; capture ring discard is consumer-side (SPSC fix); COM objects
+#     are released on an MTA thread and CreateThread failure releases clients.
+#   - readFrames/writeFrames snapshot hostSampleRate once with >0 validation;
+#     writeFrames sanitizes NaN before applyFade; mSpare growth is gated against
+#     audio callbacks; jitter growth no longer rewinds mIpcReadPos (no replay).
+#   - setMode always notifies the open worker (clears ipcRecheck); render mirror
+#     full backs off 8 ms without pinning 1 ms timer resolution; wdmLog locked and
+#     path-checked.
 # 1.2.41: adaptive Mic jitter cushion handshake (driver build 58) — UI shows
 # real adaptive latency (30..60 ms) and driver prefills/rebuilds the Mic ring.
 # 1.2.40: raise Play min jitter buffer to 20 ms & add 15 ms Mic prebuffer / 80 ms render backlog limit
@@ -106,7 +118,7 @@ cmake_minimum_required(VERSION 3.15)
 # with 16/24/32-bit PCM or 32-bit float (48 kHz / 24-bit stays the default).  The
 # plugin reads the real endpoint format from the IPC mirror header and resamples
 # between the endpoint and the project rate when they differ.
-project(WdmVstBridge VERSION 1.2.41 LANGUAGES C CXX)
+project(WdmVstBridge VERSION 1.2.43 LANGUAGES C CXX)
 
 option(WDM_SANITIZE "Enable AddressSanitizer on Debug builds (MSVC)" OFF)
 option(WDM_BUILD_TOOLS "Build standalone diag_endpoints CLI tool" OFF)

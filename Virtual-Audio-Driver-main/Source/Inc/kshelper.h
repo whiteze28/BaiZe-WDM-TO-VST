@@ -70,7 +70,8 @@ PropertyHandler_Volume
 (
     _In_  PADAPTERCOMMON        AdapterCommon,
     _In_  PPCPROPERTY_REQUEST   PropertyRequest,
-    _In_  ULONG                 MaxChannels
+    _In_  ULONG                 MaxChannels,
+    _In_  eDeviceType           DeviceType
 );
 
 NTSTATUS                            
@@ -78,7 +79,8 @@ PropertyHandler_Mute
 (
     _In_  PADAPTERCOMMON        AdapterCommon,
     _In_  PPCPROPERTY_REQUEST   PropertyRequest,
-    _In_  ULONG                 MaxChannels
+    _In_  ULONG                 MaxChannels,
+    _In_  eDeviceType           DeviceType
 );
 
 NTSTATUS

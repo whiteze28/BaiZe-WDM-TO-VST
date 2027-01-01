@@ -14,6 +14,10 @@
 #   Scheduled task "BaiZeEndpointRenamer"                AtLogOn, RunLevel Highest
 #   Log: %TEMP%\baize_renamer.log
 #------------------------------------------------------------------------------
+param(
+    [switch]$NoApply
+)
+
 $ErrorActionPreference = "Stop"
 
 # --- 1) Locate the exe (cmake Release output, or one shipped next to this file)
@@ -55,13 +59,35 @@ if (-not $isAdmin) {
     Write-Host "  Re-run install_task.bat with 'Run as administrator'."
 } else {
     # The interactive logon user may differ from this elevated process when a
-    # standard user supplied another administrator's UAC credentials.  Prefer
-    # the console/interactive user reported by Win32_ComputerSystem.
+    # standard user supplied another administrator's UAC credentials.  Resolve
+    # the interactive session user from explorer.exe's process owner first
+    # (works for RDP/console/fast-user-switch sessions); fall back to
+    # Win32_ComputerSystem.UserName (console only) and then the current user.
     $taskUser = $null
     try {
-        $csUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
-        if ($csUser) { $taskUser = [string]$csUser }
+        $mySession = (Get-Process -Id $PID).SessionId
+        $all = @(Get-Process -Name explorer -ErrorAction SilentlyContinue |
+                 Where-Object { $_.SessionId -ne 0 } | Sort-Object SessionId)
+        # R-7: prefer the explorer in OUR session (the active interactive session
+        # when launched via UAC) over a stale/smaller-numbered RDP session.
+        $explorers = @($all | Where-Object { $_.SessionId -eq $mySession })
+        if ($explorers.Count -eq 0) { $explorers = $all }
+        foreach ($ep in $explorers) {
+            $ow = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ep.Id) -ErrorAction SilentlyContinue |
+                  Invoke-CimMethod -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($ow -and $ow.User) {
+                if ($ow.Domain) { $taskUser = "{0}\{1}" -f $ow.Domain, $ow.User }
+                else { $taskUser = [string]$ow.User }
+                if ($taskUser) { break }
+            }
+        }
     } catch { }
+    if (-not $taskUser) {
+        try {
+            $csUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
+            if ($csUser) { $taskUser = [string]$csUser }
+        } catch { }
+    }
     if (-not $taskUser) {
         if ($env:USERDOMAIN) { $taskUser = "{0}\{1}" -f $env:USERDOMAIN, $env:USERNAME }
         else { $taskUser = $env:USERNAME }
@@ -84,6 +110,12 @@ if (-not $isAdmin) {
 }
 
 # --- 5) Apply now, so no reboot is needed for the first fix -----------------
-Write-Host "Applying names now..."
-& $exe
-Write-Host "Done. Log: $env:TEMP\baize_renamer.log"
+if (-not $isAdmin) {
+    Write-Host "Skipped immediate rename (not elevated); task was not registered."
+} elseif (-not $NoApply) {
+    Write-Host "Applying names now..."
+    & $exe
+    Write-Host "Done. Log: $env:TEMP\baize_renamer.log"
+} else {
+    Write-Host "Skipped immediate rename (-NoApply); logon task will apply after reboot."
+}

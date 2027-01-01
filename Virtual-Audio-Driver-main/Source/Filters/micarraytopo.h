@@ -42,7 +42,7 @@ public:
         _In_        eDeviceType             DeviceType
     )
         : CUnknown(UnknownOuter),
-        CMiniportTopologyVirtualAudioDriver(FilterDesc, DeviceMaxChannels),
+        CMiniportTopologyVirtualAudioDriver(FilterDesc, DeviceMaxChannels, DeviceType),
         m_DeviceType(DeviceType)
     {
         ASSERT(m_DeviceType == eMic1Device ||

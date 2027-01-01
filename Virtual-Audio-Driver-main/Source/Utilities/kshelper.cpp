@@ -684,12 +684,13 @@ Return Value:
 
 //=============================================================================
 #pragma code_seg("PAGE")
-NTSTATUS
+NTSTATUS                            
 PropertyHandler_Volume
 (
     _In_  PADAPTERCOMMON        AdapterCommon,
     _In_  PPCPROPERTY_REQUEST   PropertyRequest,
-    _In_  ULONG                 MaxChannels
+    _In_  ULONG                 MaxChannels,
+    _In_  eDeviceType           DeviceType
 )
 /*++
 
@@ -749,6 +750,7 @@ Return Value:
                 *plVolume = 
                     AdapterCommon->MixerVolumeRead
                     (
+                        DeviceType,
                         PropertyRequest->Node, 
                         ulChannel == ALL_CHANNELS_ID ? 0 : ulChannel
                     );
@@ -769,6 +771,7 @@ Return Value:
                     {
                         AdapterCommon->MixerVolumeWrite
                         (
+                            DeviceType,
                             PropertyRequest->Node, 
                             i, 
                             VOLUME_NORMALIZE_IN_RANGE(*plVolume)
@@ -779,6 +782,7 @@ Return Value:
                 {
                     AdapterCommon->MixerVolumeWrite
                     (
+                        DeviceType,
                         PropertyRequest->Node, 
                         ulChannel, 
                         VOLUME_NORMALIZE_IN_RANGE(*plVolume)
@@ -803,7 +807,8 @@ PropertyHandler_Mute
 (
     _In_  PADAPTERCOMMON        AdapterCommon,
     _In_  PPCPROPERTY_REQUEST   PropertyRequest,
-    _In_  ULONG                 MaxChannels
+    _In_  ULONG                 MaxChannels,
+    _In_  eDeviceType           DeviceType
 )
 /*++
 
@@ -863,6 +868,7 @@ Return Value:
                 *pfMute = 
                     AdapterCommon->MixerMuteRead
                     (
+                        DeviceType,
                         PropertyRequest->Node,
                         ulChannel == ALL_CHANNELS_ID ? 0 : ulChannel
                     );
@@ -880,6 +886,7 @@ Return Value:
                     {
                         AdapterCommon->MixerMuteWrite
                         (
+                            DeviceType,
                             PropertyRequest->Node,
                             i,
                             (*pfMute) ? TRUE : FALSE
@@ -890,6 +897,7 @@ Return Value:
                 {
                     AdapterCommon->MixerMuteWrite
                     (
+                        DeviceType,
                         PropertyRequest->Node,
                         ulChannel,
                         (*pfMute) ? TRUE : FALSE
